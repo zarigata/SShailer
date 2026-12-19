@@ -392,19 +392,11 @@ final class Transport: @unchecked Sendable {
             libssh2_agent_disconnect(agent)
             libssh2_agent_free(agent)
         }
-        var previousSocket: String? = nil
-        if let socketPath {
-            previousSocket = ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"]
-            setenv("SSH_AUTH_SOCK", socketPath, 1)
-        }
-        defer {
-            if socketPath != nil {
-                if let previousSocket { setenv("SSH_AUTH_SOCK", previousSocket, 1) } else { unsetenv("SSH_AUTH_SOCK") }
-            }
-        }
+        // The per-agent path avoids mutating the process-wide SSH_AUTH_SOCK, which other connections could read mid-change.
+        if let socketPath { libssh2_agent_set_identity_path(agent, socketPath) }
         do {
             let rc = try runUntilDone { libssh2_agent_connect(agent) }
-            guard rc == 0 else { throw SSHError.agent("connect failed: \(SSHError.sessionError(session, fallback: rc)) (SSH_AUTH_SOCK=\(ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"] ?? "unset"))") }
+            guard rc == 0 else { throw SSHError.agent("connect failed: \(SSHError.sessionError(session, fallback: rc)) (agent socket: \(socketPath ?? ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"] ?? "unset"))") }
             let listRC = try runUntilDone { libssh2_agent_list_identities(agent) }
             guard listRC == 0 else { throw SSHError.agent("list identities failed: \(SSHError.sessionError(session, fallback: listRC))") }
         } catch let error as SSHError {

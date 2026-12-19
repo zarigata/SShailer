@@ -1,4 +1,5 @@
 import AppKit
+import AgentKit
 import SSHCore
 import SwiftTerm
 import TerminalKit
@@ -7,6 +8,7 @@ import VaultCore
 // Phase 0 spikes over one AppKit window hosting a SwiftTerm TerminalView. Replaced by the real SwiftUI app in Phase 1.
 //   SShailer                        interactive SSH shell (SPIKE_PORT SPIKE_USER SPIKE_KEY SPIKE_FINGERPRINT)
 //   SShailer --self-test            A1: types a command, checks echo + PTY size, resize, render, settled phys_footprint
+//   SShailer --agent-test           A4: Secure Enclave key served by the in-process agent; signing needs Touch ID
 //   SShailer --eject-test           A7: locks when the vault's volume is detached (SPIKE_DMG = disk image path)
 //   SShailer --launch-check         A8: window paints from inside an .app bundle, then exits (scripts/build-app.sh)
 
@@ -67,21 +69,28 @@ func traceRSS(_ stage: String) {
     print(String(format: "  rss %-28@ %7d KB (%.1f MB)  footprint %.1f MB", stage as NSString, kb, Double(kb) / 1024, fp))
 }
 
-/// Runs a command to completion and discards its output; a non-zero exit throws with stderr.
-func runTool(_ path: String, _ arguments: [String]) async throws {
-    let failure = await Task.detached { () -> String? in
+/// Runs a command to completion and returns its output; a non-zero exit throws with the output instead.
+/// `environment` is merged over this process's environment.
+@discardableResult
+func runTool(_ path: String, _ arguments: [String], environment: [String: String] = [:]) async throws -> String {
+    let (status, output) = await Task.detached { () -> (Int32, String) in
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
-        let stderr = Pipe()
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = stderr
-        do { try process.run() } catch { return "\(error)" }
-        let output = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        if !environment.isEmpty {
+            process.environment = ProcessInfo.processInfo.environment.merging(environment) { _, new in new }
+        }
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        do { try process.run() } catch { return (1, "\(error)") }
+        let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         process.waitUntilExit()
-        return process.terminationStatus == 0 ? nil : output.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (process.terminationStatus, output)
     }.value
-    if let failure { throw SSHError.invalidState("\(path) \(arguments.first ?? "") exited non-zero: \(failure)") }
+    guard status == 0 else { throw SSHError.invalidState("\(path) \(arguments.first ?? "") exited \(status): \(output)") }
+    return output
 }
 
 /// Named pass/fail lines for one spike; the summary line is `<label> PASSED` or `<label> FAILED (<n>)`.
@@ -120,6 +129,7 @@ final class SpikeAppDelegate: NSObject, NSApplicationDelegate {
 
         switch CommandLine.arguments.dropFirst().first {
         case "--self-test": Task { await self.connect(selfTest: true) }
+        case "--agent-test": Task { await self.runAgentTest() }
         case "--eject-test": Task { await self.runEjectTest() }
         case "--launch-check": Task { await self.runLaunchCheck() }
         default: Task { await self.connect(selfTest: false) }
@@ -258,6 +268,96 @@ final class SpikeAppDelegate: NSObject, NSApplicationDelegate {
         terminal.keyDown(with: event)
     }
 
+    // MARK: - A4 agent + Secure Enclave (ssh-add -l lists the key; ssh and libssh2 sign after Touch ID)
+
+    private func runAgentTest() async {
+        setvbuf(stdout, nil, _IONBF, 0)  // a Touch ID prompt can stall the run; keep every line on disk
+        var checks = Checks()
+        let env = ProcessInfo.processInfo.environment
+        // SPIKE_AGENT_SOFTWARE_KEY=1 serves a plain in-memory key: same wire path, no Touch ID prompt.
+        let software = env["SPIKE_AGENT_SOFTWARE_KEY"] != nil
+        let identity: P256Identity
+        do {
+            identity = try software ? P256Identity.inMemory(comment: "SShailer spike key")
+                                    : P256Identity(comment: "SShailer spike key")
+        } catch {
+            checks.check("identity generated", false, "\(error)")
+            finish("A4 AGENT-TEST", checks)
+        }
+        checks.check("identity generated", true, "\(identity.publicKeyBlob.sshAlgorithmName ?? "?"), \(software ? "software key" : "private key never leaves the chip")")
+
+        let agent = SSHAgentServer(identities: [identity])
+        do {
+            try await agent.start()
+        } catch {
+            checks.check("agent listens", false, "\(error)")
+            finish("A4 AGENT-TEST", checks)
+        }
+        // `finish` exits the process, so a `defer` would never run; every exit below goes through `done`.
+        func done() -> Never {
+            agent.stop()
+            finish("A4 AGENT-TEST", checks)
+        }
+        checks.check("agent listens", true, agent.socketPath)
+
+        // Authorise the key on the spike sshd and hand the OpenSSH client its public half.
+        guard let keyPath = env["SPIKE_KEY"], let fingerprint = env["SPIKE_FINGERPRINT"], let port = Int(env["SPIKE_PORT"] ?? ""),
+              let user = env["SPIKE_USER"] else {
+            checks.check("SPIKE_* environment", false, "set SPIKE_PORT, SPIKE_USER, SPIKE_KEY and SPIKE_FINGERPRINT")
+            done()
+        }
+        let directory = URL(fileURLWithPath: keyPath).deletingLastPathComponent()
+        let pubKeyFile = directory.appendingPathComponent("se_key.pub")
+        let authorizedKeys = directory.appendingPathComponent("authorized_keys")
+        let line = identity.authorizedKeysLine
+        do {
+            try (line + "\n").write(to: pubKeyFile, atomically: true, encoding: .utf8)
+            let existing = (try? String(contentsOf: authorizedKeys, encoding: .utf8)) ?? ""
+            let kept = existing.split(separator: "\n", omittingEmptySubsequences: true)
+                .filter { !$0.contains(identity.publicKeyBlob.base64EncodedString()) }
+            try ((kept + [Substring(line)]).map(String.init).joined(separator: "\n") + "\n").write(to: authorizedKeys, atomically: true, encoding: .utf8)
+        } catch {
+            checks.check("public key installed", false, "\(error)")
+            done()
+        }
+        let agentEnvironment = ["SSH_AUTH_SOCK": agent.socketPath]
+        let listed = try? await runTool("/usr/bin/ssh-add", ["-l"], environment: agentEnvironment)
+        checks.check("ssh-add -l lists the key", listed.map { $0.contains("(ECDSA)") } ?? false, listed ?? "ssh-add failed")
+        // Listing needs no Touch ID, so unattended runs stop here.
+        if env["SPIKE_AGENT_LIST_ONLY"] != nil { done() }
+        // SPIKE_AGENT_HOLD=<seconds> keeps the agent up so `ssh -v` can be driven by hand.
+        if let hold = env["SPIKE_AGENT_HOLD"], let seconds = UInt32(hold) {
+            print("holding \(seconds)s with the agent up…"); try? await Task.sleep(for: .seconds(seconds)); done()
+        }
+
+        if !software { print("  touch Touch ID when prompted — two prompts follow") }
+        let started = Date()
+
+        // 1. The OpenSSH client signs through the agent (one Touch ID prompt).
+        let sshArguments = ["-p", "\(port)", "-o", "IdentityAgent=\(agent.socketPath)", "-o", "IdentitiesOnly=yes", "-i", pubKeyFile.path,
+                            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
+                            "\(user)@127.0.0.1", "echo SSH_OK"]
+        let ssh: String
+        do { ssh = try await runTool("/usr/bin/ssh", sshArguments, environment: agentEnvironment) }
+        catch { ssh = "\(error)" }
+        checks.check("ssh authenticates through the agent", ssh.contains("SSH_OK"), ssh)
+        print("  ssh step took \(Int(Date().timeIntervalSince(started) * 1000)) ms including the prompt")
+
+        // 2. Our own engine signs through the agent (second Touch ID prompt).
+        do {
+            let connection = try await SSHConnection.connect(host: "127.0.0.1", port: port, username: user,
+                                                              auth: [.agent(socketPath: agent.socketPath)],
+                                                              verifier: FingerprintVerifier(expected: fingerprint))
+            let result = try await connection.run("echo LIBSSH2_OK")
+            await connection.close()
+            let output = String(decoding: result.output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            checks.check("libssh2 agent auth", result.exitStatus == 0 && output == "LIBSSH2_OK", "\(output), \(Int(Date().timeIntervalSince(started) * 1000)) ms for both prompts")
+        } catch {
+            checks.check("libssh2 agent auth", false, "\(error)")
+        }
+        done()
+    }
+
     // MARK: - A7 eject-lock (lock fires within 1 s of detach)
 
     private func runEjectTest() async {
@@ -277,7 +377,7 @@ final class SpikeAppDelegate: NSObject, NSApplicationDelegate {
         defer { withExtendedLifetime(monitor) {} }
 
         do {
-            try? await runTool("/usr/bin/hdiutil", ["detach", volume.path]) // leftover from an earlier run
+            _ = try? await runTool("/usr/bin/hdiutil", ["detach", volume.path]) // leftover from an earlier run
             try await runTool("/usr/bin/hdiutil", ["create", "-size", "20m", "-fs", "APFS", "-volname", "SShailerSpike", "-ov", image.path])
             try await runTool("/usr/bin/hdiutil", ["attach", "-nobrowse", "-mountpoint", volume.path, image.path])
         } catch {
@@ -291,7 +391,7 @@ final class SpikeAppDelegate: NSObject, NSApplicationDelegate {
         // 1. Clean eject while the vault is open.
         var detachStarted = Date()
         Task.detached {
-            try? await runTool("/usr/bin/hdiutil", ["detach", volume.path])
+            _ = try? await runTool("/usr/bin/hdiutil", ["detach", volume.path])
             await MainActor.run { self.detachExited = Date() }
         }
         _ = await waitFor("lock after detach") { lockedAt != nil }

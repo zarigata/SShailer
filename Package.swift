@@ -92,11 +92,14 @@ let package = Package(
             "SSHCore",
             .product(name: "SwiftTerm", package: "SwiftTerm"),
         ]),
-        .executableTarget(name: "SShailer", dependencies: ["SSHCore", "VaultCore", "TerminalKit"]),
+        // In-process ssh-agent over a Unix socket, with Touch ID-gated Secure Enclave keys.
+        .target(name: "AgentKit"),
+        .executableTarget(name: "SShailer", dependencies: ["SSHCore", "VaultCore", "TerminalKit", "AgentKit"]),
         .executableTarget(name: "sshail", dependencies: ["SSHCore", "VaultCore"]),
 
         // MARK: Tests
         .testTarget(name: "SSHCoreTests", dependencies: ["SSHCore"], swiftSettings: testingSwiftSettings, linkerSettings: testingLinkerSettings),
+        .testTarget(name: "AgentKitTests", dependencies: ["AgentKit"], swiftSettings: testingSwiftSettings, linkerSettings: testingLinkerSettings),
         .testTarget(name: "VaultCoreTests", dependencies: ["VaultCore"], swiftSettings: testingSwiftSettings, linkerSettings: testingLinkerSettings),
     ]
 )

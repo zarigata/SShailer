@@ -325,3 +325,74 @@ binary directly.
 3. `LSMinimumSystemVersion` 15.0 is the floor in the plist; the machine runs macOS 26, so a macOS 15
    VM or CI runner is still required before release to prove the deployment target.
 4. Bundle id `com.sshailer.sshailer` is a placeholder until the user decides (plan open decisions).
+
+# A4 spike results — Agent + Secure Enclave (19 Dec 2026)
+
+## Result
+
+**PASS.** `AgentKit` runs an in-process ssh-agent on a Unix domain socket
+(`/tmp/sshailer-<uid>/agent.sock`, dir 0700, socket 0600) and serves a P-256 key that lives in the
+Secure Enclave. Three independent clients authenticated with it against the spike sshd:
+
+| Check | Measured |
+|---|---|
+| `ssh-add -l` over our socket | `256 SHA256:… SShailer spike key (ECDSA)` ✔ |
+| OpenSSH client: `ssh -o IdentityAgent=<socket> -i se_key.pub … echo SSH_OK` | `SSH_OK`, **2378 ms including the Touch ID prompt** ✔ |
+| `SSHConnection` through `libssh2_agent_*` to the same socket (`echo LIBSSH2_OK`) | `LIBSSH2_OK`, **3465 ms for both prompts** ✔ |
+| Software (non-SE) key, same code path (`SPIKE_AGENT_SOFTWARE_KEY=1`) | 5/5, no prompt ✔ |
+| Socket removed after the run | yes ✔ |
+
+Run log: `a4-run.txt` in the spike directory. Release build, ad-hoc signed command-line binary,
+macOS 26.6, Apple M5.
+
+## Findings
+
+1. **mpint bug cost a day of hunting.** The first implementation wrote `r` and `s` in the ECDSA
+   signature blob as raw bytes without the RFC 4251 length prefix, so the server saw one 64-byte
+   string. Symptom: sshd logs `Accepted key ECDSA SHA256:… found at authorized_keys:N` followed by
+   `Failed publickey … ssh2: ECDSA SHA256:…`; the client only sees `Permission denied (publickey)`.
+   `Tests/AgentKitTests/AgentWireTests.swift` now pins the RFC 4251 §5 mpint vectors and verifies a
+   signature against the public key for three payloads.
+2. **A non-permanent Secure Enclave key cannot be exported.** `SecKeyCopyExternalRepresentation`
+   fails with status `-4` ("export not implemented for key … com.apple.setoken"). The public key
+   (65-byte uncompressed point) exports fine.
+3. **A permanent Secure Enclave key needs a real signing identity.** With `kSecAttrIsPermanent:
+   true` an ad-hoc signed binary gets `-34018 errSecMissingEntitlement`. Adding
+   `com.apple.application-identifier` by ad-hoc entitlements does not help; adding
+   `keychain-access-groups` or `com.apple.developer.team-identifier` gets the process SIGKILLed by
+   amfid because those entitlements are restricted to Apple-issued identities.
+   Consequence for the plan: the spike key lives for the process lifetime only; Phase 3
+   (`KeychainCore`) stores SE keys permanently and therefore needs the Developer ID identity that is
+   already on the prerequisites list. The product code keeps `isSecureEnclave` on the identity so the
+   software fallback stays testable without the enclave.
+4. **CryptoKit cannot sign a pre-hashed digest with the enclave.** `SHA256Digest` has no public
+   initialiser from raw bytes, and `SecureEnclave.P256.Signing.PrivateKey` exposes no
+   `signature(for: authenticationContext:)` in this SDK. `P256Identity` therefore uses `SecKey`:
+   `SecKeyCreateRandomKey` with `kSecAttrTokenIDSecureEnclave` and an access flag of
+   `.privateKeyUsage + .userPresence`, then `SecKeyCreateSignature(.ecdsaSignatureDigestX962)` over
+   the SHA-256 of the raw agent payload, DER decoded to `r || s` through CryptoKit.
+5. **Network.framework can listen on a Unix domain socket** (`NWParameters.tcp` with
+   `requiredLocalEndpoint = .unix(path:)`). Plain BSD clients (OpenSSH, libssh2) connect to it.
+   Limits: the socket file is created as `srwxr-xr-x` (chmod to 0600 after `.ready`), it survives
+   `listener.cancel()` (unlink in `stop()`), and `NWConnection` exposes no peer credentials, so
+   same-user enforcement rests on the 0700 directory. Phase 3 should add a `getpeereid` check.
+6. **libssh2 1.11.1 has `libssh2_agent_set_identity_path`**, so `SSHCore` no longer flips the
+   process-wide `SSH_AUTH_SOCK` environment variable during agent authentication. Phase 0 smoke
+   re-run after that change: 18/18.
+7. Each connection is served on its own serial queue, so a pending Touch ID prompt on one socket
+   cannot stall another client. OpenSSH probes the agent with an empty message and with extension
+   requests (`ssh_agent_bind_hostkey`); both are answered with `SSH_AGENT_FAILURE` and the
+   connection stays usable.
+8. `os.Logger` output from the agent did not appear in `log show` during the spike; diagnostics went
+   to stderr instead. Not investigated further.
+
+## Lessons for the product
+
+1. Prompt timing: 2.4 s for a full `ssh` login including one Touch ID prompt, 1.1 s for the second
+   prompt in the same run. Two prompts per connection is the OpenSSH behaviour too (host-key binding
+   is refused, then the real signature); the product can cache an unlocked `LAContext` for a
+   user-set interval to cut it to one.
+2. Vault keys served from memory (feature #2) use the same `AgentIdentity` protocol with a software
+   key; nothing else in the agent changes.
+3. Ad-hoc builds can exercise the enclave but never persist keys; CI without a Developer ID can only
+   run the software-key path (`SPIKE_AGENT_SOFTWARE_KEY=1` equivalent in the test).
