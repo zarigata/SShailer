@@ -70,6 +70,9 @@ struct KeysView: View {
 struct KeyRow: View {
     let key: SSHKey.FileKey
     let convert: () -> Void
+    @Environment(AppModel.self) private var model
+
+    private var connectedTabs: [SessionTab] { model.tabs.filter(\.isConnected) }
 
     var body: some View {
         HStack(spacing: 10) {
@@ -79,6 +82,14 @@ struct KeyRow: View {
                 Text(detail).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             }
             Spacer()
+            Menu("Deploy to") {
+                ForEach(connectedTabs) { tab in
+                    Button(tab.title) { deploy(to: tab) }
+                }
+            }
+            .fixedSize()
+            .disabled(connectedTabs.isEmpty || key.info.publicKeyLine.isEmpty)
+            .help("Adds the public key to ~/.ssh/authorized_keys on that open session")
             Button("Copy Public Key") { copyToPasteboard(key.info.publicKeyLine) }
                 .buttonStyle(.borderless)
                 .help("The authorized_keys line")
@@ -100,6 +111,13 @@ struct KeyRow: View {
         if key.info.isEncrypted { parts.append("encrypted") }
         if key.isPPK { parts.append("PuTTY format") }
         return parts.joined(separator: " · ")
+    }
+
+    /// Types the append into the session's shell, so the user sees exactly what runs and can undo it.
+    private func deploy(to tab: SessionTab) {
+        let line = key.info.publicKeyLine.replacingOccurrences(of: "'", with: "'\\''")
+        tab.terminal.send(txt: "mkdir -p ~/.ssh && chmod 700 ~/.ssh && grep -qF '\(line)' ~/.ssh/authorized_keys 2>/dev/null"
+                          + " || echo '\(line)' >> ~/.ssh/authorized_keys\n")
     }
 }
 
