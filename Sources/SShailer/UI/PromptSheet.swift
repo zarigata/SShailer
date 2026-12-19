@@ -32,6 +32,9 @@ struct PromptSheet: View {
                     .onSubmit { model.prompts.submit() }
                 }
             }
+            if let rememberLabel = prompt.rememberLabel {
+                Toggle(rememberLabel, isOn: model.prompts.remember)
+            }
             HStack {
                 Spacer()
                 Button(prompt.cancelLabel) { model.prompts.cancel() }

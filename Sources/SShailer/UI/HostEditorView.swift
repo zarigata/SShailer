@@ -7,6 +7,7 @@ struct HostEditorView: View {
     @Environment(AppModel.self) private var model
     @State var host: HostProfile
     @State private var newMethod: AuthChoice = .agent
+    @State private var secretsVersion = 0
 
     var body: some View {
         NavigationStack {
@@ -44,6 +45,17 @@ struct HostEditorView: View {
                         .labelsHidden()
                         Button("Add") { addMethod() }
                             .disabled(!canAdd)
+                    }
+                }
+
+                Section("Saved secrets") {
+                    LabeledContent("Password", value: HostSecrets.get(.password, host: host) != nil ? "saved in Keychain" : "not saved")
+                    LabeledContent("Key passphrase", value: HostSecrets.get(.passphrase, host: host) != nil ? "saved in Keychain" : "not saved")
+                    if secretsVersion >= 0, HostSecrets.get(.password, host: host) != nil || HostSecrets.get(.passphrase, host: host) != nil {
+                        Button("Forget saved secrets", role: .destructive) {
+                            HostSecrets.forgetAll(host: host)
+                            secretsVersion += 1
+                        }
                     }
                 }
 

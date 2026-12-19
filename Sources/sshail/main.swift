@@ -1,4 +1,6 @@
+import Core
 import Foundation
+import KeychainCore
 import SSHCore
 import VaultCore
 
@@ -269,13 +271,53 @@ func kdf() async {
     exit(vector ? 0 : 2)
 }
 
+/// Round-trips a throwaway secret through the Keychain, once plain and once asking for Touch ID.
+func keychain() {
+    var ok = true
+    func check(_ name: String, _ passed: Bool, _ detail: String = "") {
+        print("\(passed ? "✔" : "✘") \(name)\(detail.isEmpty ? "" : " — \(detail)")")
+        if !passed { ok = false }
+    }
+    let service = "com.sshailer.sshail.selftest", account = "roundtrip-\(UUID().uuidString)"
+    defer { try? Keychain.delete(service: service, account: account) }
+
+    do {
+        let protection = try Keychain.set(Secret("first"), service: service, account: account)
+        check("login keychain write", protection == .loginKeychain, "\(protection)")
+        check("read back", try Keychain.get(service: service, account: account) == Secret("first"))
+        check("exists", Keychain.exists(service: service, account: account))
+        _ = try Keychain.set(Secret("second"), service: service, account: account)
+        check("overwrite", try Keychain.get(service: service, account: account) == Secret("second"))
+        try Keychain.delete(service: service, account: account)
+        check("delete", !Keychain.exists(service: service, account: account))
+
+        let guarded = try Keychain.set(Secret("guarded"), service: service, account: account, requireUserPresence: true)
+        switch guarded {
+        case .userPresence:
+            check("Touch ID guarded item", (try Keychain.get(service: service, account: account, allowPrompt: false)) == nil,
+                  "read without prompt is refused")
+            try Keychain.delete(service: service, account: account)
+        case .loginKeychain:
+            print("• Touch ID guard unavailable for this build (no Apple-issued identity) — fell back to the login keychain")
+            try Keychain.delete(service: service, account: account)
+        }
+    } catch {
+        check("keychain self-test", false, "\(error)")
+    }
+    print(ok ? "KEYCHAIN SELF-TEST PASSED" : "KEYCHAIN SELF-TEST FAILED")
+    exit(ok ? 0 : 1)
+}
+
 let args = CommandLine.arguments
 if args.count > 1, args[1] == "smoke" {
     await smoke()
 } else if args.count > 1, args[1] == "kdf" {
     await kdf()
+} else if args.count > 1, args[1] == "keychain" {
+    keychain()
 } else {
     print("usage: sshail smoke   (env: SPIKE_PORT SPIKE_USER SPIKE_KEY SPIKE_FINGERPRINT SPIKE_DIR [SSH_AUTH_SOCK])")
     print("       sshail kdf     (Argon2id timing for the vault profiles; run the release build)")
+    print("       sshail keychain (Keychain round trip; run the release build)")
     print("libssh2 \(LibSSH2.version), \(LibSSH2.openSSLVersion)")
 }

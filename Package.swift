@@ -83,6 +83,7 @@ let package = Package(
         // Saved hosts and settings: records, JSON persistence, no UI.
         .target(name: "Core"),
         .target(name: "SSHCore", dependencies: [
+            "Core",
             "libssh2",
             .product(name: "OpenSSL", package: "openssl-spm"), // only for OPENSSL_init_crypto flags
         ]),
@@ -94,17 +95,20 @@ let package = Package(
             "SSHCore",
             .product(name: "SwiftTerm", package: "SwiftTerm"),
         ]),
+        // Passwords and passphrases in the Keychain (Touch ID guard needs an Apple-issued identity).
+        .target(name: "KeychainCore", dependencies: ["Core"]),
         // In-process ssh-agent over a Unix socket, with Touch ID-gated Secure Enclave keys.
         .target(name: "AgentKit"),
         // AI Copilot backends: Ollama (native NDJSON) and any OpenAI-compatible endpoint (SSE).
         .target(name: "AIKit"),
-        .executableTarget(name: "SShailer", dependencies: ["Core", "SSHCore", "VaultCore", "TerminalKit", "AgentKit", "AIKit"]),
-        .executableTarget(name: "sshail", dependencies: ["SSHCore", "VaultCore"]),
+        .executableTarget(name: "SShailer", dependencies: ["Core", "SSHCore", "KeychainCore", "VaultCore", "TerminalKit", "AgentKit", "AIKit"]),
+        .executableTarget(name: "sshail", dependencies: ["Core", "SSHCore", "KeychainCore", "VaultCore"]),
 
         // MARK: Tests
         .testTarget(name: "CoreTests", dependencies: ["Core"], swiftSettings: testingSwiftSettings, linkerSettings: testingLinkerSettings),
         .testTarget(name: "SSHCoreTests", dependencies: ["SSHCore"], swiftSettings: testingSwiftSettings, linkerSettings: testingLinkerSettings),
         .testTarget(name: "AgentKitTests", dependencies: ["AgentKit"], swiftSettings: testingSwiftSettings, linkerSettings: testingLinkerSettings),
+        .testTarget(name: "KeychainCoreTests", dependencies: ["KeychainCore"], swiftSettings: testingSwiftSettings, linkerSettings: testingLinkerSettings),
         .testTarget(name: "VaultCoreTests", dependencies: ["VaultCore"], swiftSettings: testingSwiftSettings, linkerSettings: testingLinkerSettings),
         .testTarget(name: "AIKitTests", dependencies: ["AIKit"], swiftSettings: testingSwiftSettings, linkerSettings: testingLinkerSettings),
     ]

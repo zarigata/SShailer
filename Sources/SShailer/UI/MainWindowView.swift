@@ -30,7 +30,10 @@ struct MainWindowView: View {
                             isPresented: Binding(get: { deletingHost != nil }, set: { if !$0 { deletingHost = nil } }),
                             titleVisibility: .visible) {
             Button("Delete", role: .destructive) {
-                if let host = deletingHost { model.hosts.delete(id: host.id) }
+                if let host = deletingHost {
+                    HostSecrets.forgetAll(host: host)
+                    model.hosts.delete(id: host.id)
+                }
                 deletingHost = nil
             }
         } message: {

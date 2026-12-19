@@ -82,8 +82,12 @@ final class SessionTab: Identifiable {
     // MARK: - Connection flow
 
     private func establish() async {
-        var password: Secret?
-        var passphrase: Secret?
+        // Saved secrets come from the Keychain; a wrong one still gets a prompt below.
+        var password: Secret? = host.auth.contains(.password) ? HostSecrets.get(.password, host: host) : nil
+        var passphrase: Secret? = host.auth.contains { if case .keyFile = $0 { true } else { false } }
+            ? HostSecrets.get(.passphrase, host: host) : nil
+        var askedPassword = false
+        var askedPassphrase = false
         // shortcut: a password or passphrase needed mid-handshake costs a second connect (SSHCore takes
         // secrets before the handshake, not when the server rejects). Upgrade to a lazy AuthMethod in
         // SSHCore if the extra round trip ever matters (one local handshake, ~100 ms).
@@ -109,37 +113,41 @@ final class SessionTab: Identifiable {
                 phase = .idle
                 return
             } catch {
-                guard let retry = await retryDecision(for: error, password: password, passphrase: passphrase) else {
+                guard let retry = await retryDecision(for: error, askedPassword: askedPassword, askedPassphrase: askedPassphrase) else {
                     phase = .ended(Self.describe(error))
                     return
                 }
                 switch retry {
-                case .password(let secret): password = secret
-                case .passphrase(let secret): passphrase = secret
+                case .password(let secret, let remember):
+                    askedPassword = true
+                    password = secret
+                    if remember { HostSecrets.set(secret, kind: .password, host: host) } else { HostSecrets.forget(.password, host: host) }
+                case .passphrase(let secret, let remember):
+                    askedPassphrase = true
+                    passphrase = secret
+                    if remember { HostSecrets.set(secret, kind: .passphrase, host: host) } else { HostSecrets.forget(.passphrase, host: host) }
                 }
             }
         }
         phase = .ended("Authentication failed.")
     }
 
-    private enum Retry { case password(Secret), passphrase(Secret) }
+    private enum Retry { case password(Secret, remember: Bool), passphrase(Secret, remember: Bool) }
 
     /// Asks for the one secret that may unblock a failed connect, or nil to give up.
-    private func retryDecision(for error: Error, password: Secret?, passphrase: Secret?) async -> Retry? {
+    private func retryDecision(for error: Error, askedPassword: Bool, askedPassphrase: Bool) async -> Retry? {
         // An encrypted key file without a passphrase: libssh2 answers KEYFILE_AUTH_FAILED (-48).
-        if case SSHError.libssh2(let code, _) = error, code == -48, passphrase == nil {
+        if case SSHError.libssh2(let code, _) = error, code == -48, !askedPassphrase {
             return await askSecret(title: "Private key passphrase", message: "The private key for \(host.displayName) is encrypted.",
                                    label: "Passphrase").map(Retry.passphrase)
         }
-        guard case SSHError.authFailed(let available) = error, password == nil,
+        guard case SSHError.authFailed(let available) = error, !askedPassword,
               host.auth.contains(.password), available.contains("password") else { return nil }
         return await askSecret(title: "Password", message: host.endpoint, label: "Password").map(Retry.password)
     }
 
-    private func askSecret(title: String, message: String, label: String) async -> Secret? {
-        guard let answer = await prompts.ask(title: title, message: message,
-                                             fields: [PromptField(label: label, secure: true)]) else { return nil }
-        return Secret(answer[0])
+    private func askSecret(title: String, message: String, label: String) async -> (secret: Secret, remember: Bool)? {
+        await prompts.askSecret(title: title, message: message, label: label, rememberLabel: "Save in Keychain")
     }
 
     private func authMethods(password: Secret?, passphrase: Secret?) -> [AuthMethod] {
