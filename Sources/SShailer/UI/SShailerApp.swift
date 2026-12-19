@@ -32,6 +32,12 @@ struct SShailerApp: App {
                 .keyboardShortcut("l", modifiers: [.shift, .command])
             }
         }
+        // One window per opened SFTP browser; the value is the host id.
+        WindowGroup("SFTP", id: "sftp", for: UUID.self) { hostID in
+            SFTPWindowView(hostID: hostID.wrappedValue)
+                .environment(model)
+        }
+        .defaultSize(width: 680, height: 460)
         Settings {
             SettingsView()
                 .environment(model)

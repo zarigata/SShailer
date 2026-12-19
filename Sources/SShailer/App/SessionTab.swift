@@ -86,12 +86,10 @@ final class SessionTab: Identifiable {
 
     private func establish() async {
         // Saved secrets come from the vault (for vault hosts) or the Keychain; a wrong one still gets a prompt below.
-        let keyPaths = host.auth.compactMap { if case .keyFile(let path) = $0 { return path } else { return nil } }
-        var password: Secret? = secrets.password ?? (host.auth.contains(.password) ? HostSecrets.get(.password, host: host) : nil)
-        // A passphrase is saved per key (fingerprint) and, for older hosts, per host.
-        var passphrase: Secret? = secrets.passphrase
-            ?? (keyPaths.isEmpty ? nil
-                : HostSecrets.get(.passphrase, host: host) ?? keyPaths.lazy.compactMap(KeySecrets.passphrase(forFileAt:)).first)
+        let keyPaths = HostAuth.keyPaths(of: host)
+        let saved = HostAuth.secrets(for: host, overriding: .init(password: secrets.password, passphrase: secrets.passphrase))
+        var password: Secret? = saved.password
+        var passphrase: Secret? = saved.passphrase
         var askedPassword = false
         var askedPassphrase = false
         // shortcut: a password or passphrase needed mid-handshake costs a second connect (SSHCore takes
@@ -101,8 +99,9 @@ final class SessionTab: Identifiable {
             do {
                 let key = ConnectionPool.Key(host: host.hostname, port: host.port, username: host.username)
                 let connection = try await pool.acquire(key: key,
-                                                       auth: authMethods(password: password, passphrase: passphrase),
-                                                       verifier: makeVerifier(),
+                                                       auth: HostAuth.methods(for: host, prompts: prompts,
+                                                                            secrets: .init(password: password, passphrase: passphrase)),
+                                                       verifier: HostAuth.verifier(prompts: prompts, knownHosts: knownHosts),
                                                        options: SSHOptions())
                 if Task.isCancelled {
                     phase = .idle
@@ -160,35 +159,6 @@ final class SessionTab: Identifiable {
 
     private func askSecret(title: String, message: String, label: String) async -> (secret: Secret, remember: Bool)? {
         await prompts.askSecret(title: title, message: message, label: label, rememberLabel: "Save in Keychain")
-    }
-
-    private func authMethods(password: Secret?, passphrase: Secret?) -> [AuthMethod] {
-        host.auth.compactMap { choice in
-            switch choice {
-            case .agent:
-                return .agent(socketPath: nil)
-            case .keyFile(let path):
-                let url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
-                guard let data = try? Data(contentsOf: url) else { return nil }
-                return .publicKey(PrivateKeyMaterial(privateKey: data, passphrase: passphrase))
-            case .password:
-                return password.map(AuthMethod.password)
-            case .keyboardInteractive:
-                let prompts = self.prompts
-                return .keyboardInteractive { round, name, instruction in
-                    await PromptCenter.answer(round: round, name: name, instruction: instruction, center: prompts)
-                }
-            }
-        }
-    }
-
-    private func makeVerifier() -> HostKeyVerifier {
-        let prompts = self.prompts
-        let knownHosts = self.knownHosts
-        return KnownHostsVerifier(store: knownHosts) { host, port, key, match in
-            await PromptCenter.confirmHostKey(host: host, port: port, key: key, match: match,
-                                              center: prompts, knownHosts: knownHosts)
-        }
     }
 
     // MARK: - Errors

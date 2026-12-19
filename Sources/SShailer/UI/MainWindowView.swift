@@ -6,6 +6,7 @@ import VaultCore
 /// Main window: host sidebar on the left, terminal tabs on the right.
 struct MainWindowView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.openWindow) private var openWindow
     @State private var selectedHostID: UUID?
     @State private var editingHost: HostProfile?
     @State private var showingKeys = false
@@ -70,7 +71,10 @@ struct MainWindowView: View {
                         ForEach(model.vaultHosts, id: \.profile.id) { entry in
                             HostRow(host: entry.profile)
                                 .onTapGesture(count: 2) { connect(entry) }
-                                .contextMenu { Button("Connect") { connect(entry) } }
+                                .contextMenu {
+                                    Button("Connect") { connect(entry) }
+                                    Button("SFTP…") { openWindow(id: "sftp", value: entry.profile.id) }
+                                }
                         }
                     }
                 }
@@ -84,6 +88,7 @@ struct MainWindowView: View {
                                     .onTapGesture(count: 2) { model.connect(to: host) }
                                     .contextMenu {
                                         Button("Connect") { model.connect(to: host) }
+                                        Button("SFTP…") { openWindow(id: "sftp", value: host.id) }
                                         Button("Edit…") { editingHost = host }
                                         Divider()
                                         Button("Delete…", role: .destructive) { deletingHost = host }
