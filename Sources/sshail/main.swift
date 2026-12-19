@@ -1,0 +1,237 @@
+import Foundation
+import SSHCore
+
+// sshail — thin CLI over SSHCore. Today: `sshail smoke` runs the Phase 0 end-to-end check.
+// Later: `sshail user@host` for quick terminal sessions from the app's engine.
+
+struct FingerprintVerifier: HostKeyVerifier {
+    let expected: String
+    func verify(host: String, port: Int, key: HostKey) async -> Bool {
+        print("  server host key: \(key.algorithm) \(key.fingerprint)")
+        return key.fingerprint == expected
+    }
+}
+
+func rssMB() -> Double {
+    var info = rusage()
+    getrusage(RUSAGE_SELF, &info)
+    return Double(info.ru_maxrss) / 1_048_576
+}
+
+/// Live TCP sockets of this process, counted with `lsof` (the plan's A3 acceptance check).
+func tcpConnectionCount() -> Int? {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+    process.arguments = ["-a", "-i", "TCP", "-p", String(getpid()), "-F", "n"]
+    let pipe = Pipe()
+    process.standardOutput = pipe
+    process.standardError = FileHandle.nullDevice
+    guard (try? process.run()) != nil else { return nil }
+    let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    process.waitUntilExit()
+    return output.split(separator: "\n").filter { $0.hasPrefix("n") }.count
+}
+
+func smoke() async {
+    setvbuf(stdout, nil, _IONBF, 0) // never lose results to a buffered stdout
+    let env = ProcessInfo.processInfo.environment
+    let port = Int(env["SPIKE_PORT"] ?? "2222")!
+    let user = env["SPIKE_USER"] ?? NSUserName()
+    let keyPath = env["SPIKE_KEY"]!
+    let expectedFingerprint = env["SPIKE_FINGERPRINT"]!
+    let agentSocket = env["SSH_AUTH_SOCK"]
+    let work = env["SPIKE_DIR"]!
+    let start = Date()
+    var failures = 0
+
+    func check(_ name: String, _ ok: Bool, _ detail: String = "") {
+        print("\(ok ? "✔" : "✘") \(name)\(detail.isEmpty ? "" : " — \(detail)")")
+        if !ok { failures += 1 }
+    }
+
+    // --- 1. Public key auth (key from memory) + fingerprint verification
+    let keyData = try! Data(contentsOf: URL(fileURLWithPath: keyPath))
+    let methods: [AuthMethod] = [.publicKey(.init(privateKey: keyData))] + (agentSocket != nil ? [.agent(socketPath: nil)] : [])
+    let conn: SSHConnection
+    do {
+        conn = try await SSHConnection.connect(host: "127.0.0.1", port: port, username: user, auth: methods,
+                                               verifier: FingerprintVerifier(expected: expectedFingerprint))
+        check("connect + public key auth", true, String(format: "%.0f ms", Date().timeIntervalSince(start) * 1000))
+    } catch {
+        check("connect + public key auth", false, "\(error)")
+        exit(1)
+    }
+
+    // --- 2. Agent auth through SSH_AUTH_SOCK (the libssh2_agent_* path; the socket is the private
+    // agent the spike script started, or AgentKit's socket once that exists)
+    if let agentSocket {
+        do {
+            let viaAgent = try await SSHConnection.connect(host: "127.0.0.1", port: port, username: user,
+                                                           auth: [.agent(socketPath: agentSocket)],
+                                                           verifier: FingerprintVerifier(expected: expectedFingerprint))
+            let (_, status) = try await viaAgent.run("echo AGENT_OK")
+            check("agent auth via SSH_AUTH_SOCK", status == 0, "status=\(status ?? -1)")
+            await viaAgent.close()
+        } catch { check("agent auth via SSH_AUTH_SOCK", false, "\(error)") }
+    } else {
+        print("• agent auth skipped (no SSH_AUTH_SOCK)")
+    }
+
+    // --- 3. exec
+    do {
+        let (out, status) = try await conn.run("echo hello from SShailer; echo cols=$COLUMNS; uname -sm")
+        let text = String(decoding: out, as: UTF8.self)
+        check("exec", status == 0 && text.contains("hello from SShailer"), "status=\(status ?? -1) \(text.replacingOccurrences(of: "\n", with: " | "))")
+    } catch { check("exec", false, "\(error)") }
+
+    // --- 4. exec with non-zero exit propagates status
+    do {
+        let (_, status) = try await conn.run("exit 7")
+        check("exit status", status == 7, "status=\(status ?? -1)")
+    } catch { check("exit status", false, "\(error)") }
+
+    // --- 5. shell with PTY (env + size)
+    do {
+        let shell = try await conn.openShell(term: "xterm-256color", cols: 120, rows: 40, env: ["SSHAILER": "1"])
+        // Wait for the first output (banner/prompt) before typing: a login shell may discard
+        // typeahead that lands before it starts reading the tty.
+        var out = try await shell.read()
+        try await shell.write("echo SHELL_OK size=$(stty size) sshailer=$SSHAILER; exit\n")
+        out.append(try await shell.readToEnd())
+        let text = String(decoding: out, as: UTF8.self)
+        check("shell + PTY 120x40 + env", text.contains("SHELL_OK") && text.contains("size=40 120") && text.contains("sshailer=1"),
+              text.replacingOccurrences(of: "\u{1B}", with: "ESC").replacingOccurrences(of: "\n", with: " | ").prefix(200).description)
+    } catch { check("shell + PTY", false, "\(error)") }
+
+    // --- 6. Three concurrent channels interleaving on ONE connection
+    do {
+        let a = try await conn.exec("for i in 1 2 3; do echo A$i; sleep 0.3; done")
+        let b = try await conn.exec("for i in 1 2 3; do echo B$i; sleep 0.3; done")
+        let c = try await conn.exec("for i in 1 2 3; do echo C$i; sleep 0.3; done")
+        async let oa = a.readToEnd()
+        async let ob = b.readToEnd()
+        async let oc = c.readToEnd()
+        let (ra, rb, rc) = try await (oa, ob, oc)
+        let sa = String(decoding: ra, as: UTF8.self), sb = String(decoding: rb, as: UTF8.self), sc = String(decoding: rc, as: UTF8.self)
+        check("3 concurrent exec channels multiplexed", sa.contains("A3") && sb.contains("B3") && sc.contains("C3"))
+        _ = await a.finish(); _ = await b.finish(); _ = await c.finish()
+    } catch { check("concurrent channels", false, "\(error)") }
+
+    // --- 7. SFTP: list, write/read round trip, mkdir, rename, chmod, upload/download 8 MB, remove
+    do {
+        let sftp = try await conn.openSFTP()
+        let home = try await sftp.realPath(".")
+        let entries = try await sftp.list(home)
+        check("SFTP list \(home)", entries.count > 0, "\(entries.count) entries, e.g. \(entries.prefix(3).map { "\($0.attributes.permissionString) \($0.filename)" }.joined(separator: ", "))")
+
+        let probe = "\(home)/.sshailer-spike-\(getpid())"
+        try await sftp.mkdir(probe, mode: 0o700)
+        let dirAttrs = try await sftp.stat(probe)
+        check("SFTP mkdir + stat", dirAttrs.isDirectory && dirAttrs.permissionBits == 0o700, "mode \(dirAttrs.permissionString)")
+
+        try await sftp.write("\(probe)/note.txt", data: Data("hello sftp".utf8))
+        let back = try await sftp.read("\(probe)/note.txt")
+        check("SFTP write + read round trip", back == Data("hello sftp".utf8))
+
+        try await sftp.rename("\(probe)/note.txt", to: "\(probe)/renamed.txt")
+        try await sftp.chmod("\(probe)/renamed.txt", mode: 0o600)
+        let fileAttrs = try await sftp.stat("\(probe)/renamed.txt")
+        check("SFTP rename + chmod", fileAttrs.isRegularFile && fileAttrs.permissionBits == 0o600,
+              "flags=0o\(String(fileAttrs.flags, radix: 8)) mode \(fileAttrs.permissionString)")
+
+        var big = Data(count: 8 * 1024 * 1024)
+        big.withUnsafeMutableBytes { raw in
+            for i in 0..<raw.count { raw[i] = UInt8(truncatingIfNeeded: i &* 31 &+ 7) }
+        }
+        let local = "\(work)/big.bin"
+        try big.write(to: URL(fileURLWithPath: local))
+        let t0 = Date()
+        try await sftp.upload(from: URL(fileURLWithPath: local), to: "\(probe)/big.bin")
+        let uploadSeconds = Date().timeIntervalSince(t0)
+        let t1 = Date()
+        try await sftp.download("\(probe)/big.bin", to: URL(fileURLWithPath: "\(work)/big-down.bin"))
+        let downloadSeconds = Date().timeIntervalSince(t1)
+        let roundTripped = try! Data(contentsOf: URL(fileURLWithPath: "\(work)/big-down.bin"))
+        check("SFTP upload + download 8 MB", roundTripped == big,
+              String(format: "up %.1f MB/s, down %.1f MB/s", 8 / uploadSeconds, 8 / downloadSeconds))
+
+        try await sftp.remove("\(probe)/big.bin")
+        try await sftp.remove("\(probe)/renamed.txt")
+        try await sftp.rmdir(probe)
+        let after = try? await sftp.stat(probe)
+        check("SFTP remove + rmdir", after == nil, after.map { "still there: flags=0o\(String($0.flags, radix: 8))" } ?? "gone")
+        await sftp.close()
+    } catch { check("SFTP", false, "\(error)") }
+
+    // --- 8. direct-tcpip forwarding: open a tunnel to the sshd itself through the server, read its banner
+    do {
+        let tunnel = try await conn.openDirectTCPIP(host: "127.0.0.1", port: port)
+        let banner = try await tunnel.read()
+        let text = String(decoding: banner, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        check("direct-tcpip tunnel", text.hasPrefix("SSH-2.0-"), text)
+        await tunnel.close()
+    } catch { check("direct-tcpip tunnel", false, "\(error)") }
+
+    // --- 9. Host key persistence in known_hosts format
+    do {
+        let store = KnownHostsStore(path: "\(work)/known_hosts")
+        store.add(host: "127.0.0.1", port: port, key: conn.hostKey, comment: "sshailer")
+        let match = store.check(host: "127.0.0.1", port: port, key: conn.hostKey)
+        let contents = try String(contentsOfFile: "\(work)/known_hosts", encoding: .utf8)
+        check("known_hosts write + check", match == .match && contents.hasPrefix("[127.0.0.1]:\(port) ssh-ed25519 "), contents.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60).description + "…")
+    } catch { check("known_hosts", false, "\(error)") }
+
+    // --- 10. Wrong host key is rejected before credentials are sent
+    do {
+        var wrong = conn.hostKey.blob
+        wrong[wrong.count - 1] ^= 0xFF
+        let badKey = HostKey(algorithm: conn.hostKey.algorithm, blob: wrong)
+        _ = try await SSHConnection.connect(host: "127.0.0.1", port: port, username: user,
+                                            auth: [.publicKey(.init(privateKey: keyData))],
+                                            verifier: FingerprintVerifier(expected: badKey.fingerprint))
+        check("host key mismatch rejected", false, "connection unexpectedly succeeded")
+    } catch SSHError.hostKeyRejected(let key) {
+        check("host key mismatch rejected", true, "\(key.algorithm) rejected")
+    } catch { check("host key mismatch rejected", false, "\(error)") }
+
+    // --- 11. Wrong key fails with the server's method list
+    do {
+        let bogus = Data("-----BEGIN OPENSSH PRIVATE KEY-----\nbogus\n-----END OPENSSH PRIVATE KEY-----\n".utf8)
+        _ = try await SSHConnection.connect(host: "127.0.0.1", port: port, username: user,
+                                            auth: [.publicKey(.init(privateKey: bogus))],
+                                            verifier: FingerprintVerifier(expected: expectedFingerprint))
+        check("bad key → authFailed with methods", false, "unexpectedly authenticated")
+    } catch let error as SSHError {
+        if case .authFailed(let methods) = error { check("bad key → authFailed with methods", true, methods.joined(separator: ",")) }
+        else { check("bad key → authFailed", false, "\(error)") }
+    } catch { check("bad key → authFailed", false, "\(error)") }
+
+    // --- 12. Connection refused surfaces as .connect
+    do {
+        _ = try await SSHConnection.connect(host: "127.0.0.1", port: 1, username: user, auth: [.none],
+                                            verifier: AcceptAllHostKeyVerifier(),
+                                            options: { var o = SSHOptions(); o.connectTimeout = 3; return o }())
+        check("connection refused → .connect", false, "unexpectedly connected")
+    } catch let error as SSHError {
+        if case .connect = error { check("connection refused → .connect", true, "\(error)") }
+        else { check("connection refused → .connect", false, "\(error)") }
+    } catch { check("connection refused → .connect", false, "\(error)") }
+
+    // --- 13. Every channel above shared ONE TCP connection, and the closed connections are really gone
+    if let count = tcpConnectionCount() {
+        check("exactly one TCP connection still open", count == 1, "lsof: \(count)")
+    } else { check("exactly one TCP connection still open", false, "lsof unavailable") }
+
+    await conn.close()
+    print(String(format: "peak RSS: %.1f MB", rssMB()))
+    print(failures == 0 ? "ALL CHECKS PASSED" : "\(failures) CHECK(S) FAILED")
+    exit(failures == 0 ? 0 : 2)
+}
+
+let args = CommandLine.arguments
+if args.count > 1, args[1] == "smoke" {
+    await smoke()
+} else {
+    print("usage: sshail smoke   (env: SPIKE_PORT SPIKE_USER SPIKE_KEY SPIKE_FINGERPRINT SPIKE_DIR [SSH_AUTH_SOCK])")
+    print("libssh2 \(LibSSH2.version), \(LibSSH2.openSSLVersion)")
+}
