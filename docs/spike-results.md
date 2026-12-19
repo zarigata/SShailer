@@ -261,3 +261,67 @@ cores for under half a second. Both are acceptable for an interactive unlock.
    with any past or future cost.
 3. `String(format:)` with `%s` and a Swift `String` is a C-string read of garbage (SIGSEGV in
    `_platform_strlen`); interpolate text and keep `String(format:)` for numbers only.
+
+# A7 spike results — Eject-lock (19 Dec 2026)
+
+## Result
+
+**PASS.** `VaultCore/VolumeMonitor` wraps `NSWorkspace.didMountNotification` / `didUnmountNotification`
+(handlers on the main actor; `VolumeMonitor.path(_:isOn:)` matches a vault path to a volume). The
+spike is `SShailer --eject-test`: it creates a 20 MB APFS disk image, attaches it at
+`/Volumes/SShailerSpike`, writes `keys.ssvlt`, then detaches twice — once cleanly and once with
+`-force` while the vault file is still open (the "drive pulled out" case).
+
+| Scenario | Lock after `hdiutil detach` started | Gate |
+|---|---|---|
+| Clean detach, vault file written | 53–87 ms over 5 runs (`hdiutil` itself exits after ~178 ms) | ≤ 1 s ✔ |
+| `detach -force`, vault file open | 53–243 ms | ≤ 1 s ✔ |
+
+The unmount notification arrives *before* `hdiutil` exits, so the lock is not delayed by the eject.
+
+One outlier on the very first run ever on this machine: 10.59 s between `detach` starting and the
+volume disappearing. It did not recur in 5 later runs with fresh images each time; `hdiutil detach`
+run from a shell takes 0.14 s. Most likely first-mount housekeeping on a brand-new mount point
+(Spotlight/Finder). The check prints both timings, so a recurrence will show up as hdiutil taking
+the time, not the notification.
+
+## Lessons for the product
+
+1. `NSWorkspace` posts mount/unmount notifications on the main thread; `queue: .main` plus
+   `MainActor.assumeIsolated` keeps the handler synchronous with the event (no extra hop, no
+   delay before zeroizing keys).
+2. Lock on **unmount**, not on `didEjectNotification`: a pulled drive may never report an eject,
+   and the vault is unreachable the moment the volume is gone.
+3. A forced detach with an open file handle still notifies, so `VaultStore` needs no polling of
+   `stat()` on the vault path; but the write-through cache must treat any write error after the
+   lock as "volume gone", not as a disk-full condition.
+4. The spike's leftover-volume cleanup (`detach` before `create -ov`) belongs in the product test
+   fixture: a crashed run leaves `/Volumes/SShailerSpike` mounted and the next `attach` fails.
+
+# A8 spike results — Packaging + budgets (19 Dec 2026)
+
+## Result
+
+**PASS.** `scripts/build-app.sh` builds release, writes `SShailer.app/Contents/{MacOS,Info.plist}`,
+ad-hoc signs with `--options runtime`, then runs the gates. Launch is proven through LaunchServices
+(`open -W SShailer.app --args --launch-check`, stdout captured to a file), not by executing the
+binary directly.
+
+| Gate | Measured | Limit |
+|---|---|---|
+| `du -sh SShailer.app` | **9.3 MB** (binary 9.77 MB = 9.3 MiB on disk, plist + `_CodeSignature` < 20 KB) | ≤ 12 MB ✔ |
+| `otool -L` | 41 lines, all `/System/Library/Frameworks/…`, `/usr/lib/libSystem`, `/usr/lib/libz.1.dylib` | system only ✔ |
+| `codesign --verify --strict` (ad-hoc, hardened runtime) | OK | — |
+| Launch from `.app` bundle | `Bundle.main.bundleURL.pathExtension == "app"`, window on screen, terminal paints | ✔ |
+| App starts with hardened runtime and no entitlements | yes (no JIT, no dyld env, no unsigned memory needed by SwiftTerm/libssh2/OpenSSL) | — |
+
+## Lessons for the product
+
+1. `open -W --stdout <file> --stderr <file> <app> --args …` is the Finder-equivalent launch test:
+   it goes through LaunchServices, resolves the bundle's `CFBundleExecutable`, and gives a exit
+   code and captured output. Use it in CI; `open` without `-W` returns before the app exits.
+2. No stripping needed to meet the size gate. If the real app grows past 12 MB, `strip -x` on the
+   binary after `dsymutil` is the first lever; dead-code stripping is already on in release.
+3. `LSMinimumSystemVersion` 15.0 is the floor in the plist; the machine runs macOS 26, so a macOS 15
+   VM or CI runner is still required before release to prove the deployment target.
+4. Bundle id `com.sshailer.sshailer` is a placeholder until the user decides (plan open decisions).

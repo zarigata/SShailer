@@ -2,11 +2,13 @@ import AppKit
 import SSHCore
 import SwiftTerm
 import TerminalKit
+import VaultCore
 
-// A1 terminal spike: one AppKit window hosting a SwiftTerm TerminalView over a live SSH shell.
-//   SShailer              interactive shell (connects with SPIKE_PORT SPIKE_USER SPIKE_KEY SPIKE_FINGERPRINT)
-//   SShailer --self-test  types a command, checks echo + PTY size, resize, render, settled phys_footprint, exits 0/1
-// Replaced by the real SwiftUI app in Phase 1.
+// Phase 0 spikes over one AppKit window hosting a SwiftTerm TerminalView. Replaced by the real SwiftUI app in Phase 1.
+//   SShailer                        interactive SSH shell (SPIKE_PORT SPIKE_USER SPIKE_KEY SPIKE_FINGERPRINT)
+//   SShailer --self-test            A1: types a command, checks echo + PTY size, resize, render, settled phys_footprint
+//   SShailer --eject-test           A7: locks when the vault's volume is detached (SPIKE_DMG = disk image path)
+//   SShailer --launch-check         A8: window paints from inside an .app bundle, then exits (scripts/build-app.sh)
 
 struct FingerprintVerifier: HostKeyVerifier {
     let expected: String
@@ -58,11 +60,37 @@ func currentFootprintBytes() -> UInt64? {
     return kr == KERN_SUCCESS ? info.phys_footprint : nil
 }
 
-/// `SPIKE_RSS_TRACE=1` prints RSS (KB) at each stage of the spike; the memory-budget breakdown for A8.
+/// `SPIKE_RSS_TRACE=1` prints RSS + footprint at each stage of a spike; the memory-budget breakdown for A8.
 func traceRSS(_ stage: String) {
     guard ProcessInfo.processInfo.environment["SPIKE_RSS_TRACE"] != nil, let kb = currentRSSKB() else { return }
     let fp = Double(currentFootprintBytes() ?? 0) / 1_048_576
     print(String(format: "  rss %-28@ %7d KB (%.1f MB)  footprint %.1f MB", stage as NSString, kb, Double(kb) / 1024, fp))
+}
+
+/// Runs a command to completion and discards its output; a non-zero exit throws with stderr.
+func runTool(_ path: String, _ arguments: [String]) async throws {
+    let failure = await Task.detached { () -> String? in
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = arguments
+        let stderr = Pipe()
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = stderr
+        do { try process.run() } catch { return "\(error)" }
+        let output = String(decoding: stderr.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        process.waitUntilExit()
+        return process.terminationStatus == 0 ? nil : output.trimmingCharacters(in: .whitespacesAndNewlines)
+    }.value
+    if let failure { throw SSHError.invalidState("\(path) \(arguments.first ?? "") exited non-zero: \(failure)") }
+}
+
+/// Named pass/fail lines for one spike; the summary line is `<label> PASSED` or `<label> FAILED (<n>)`.
+struct Checks {
+    var failures = 0
+    mutating func check(_ name: String, _ ok: Bool, _ detail: String = "") {
+        print("\(ok ? "✔" : "✘") \(name)\(detail.isEmpty ? "" : " — \(detail)")")
+        if !ok { failures += 1 }
+    }
 }
 
 @MainActor
@@ -73,8 +101,8 @@ final class SpikeAppDelegate: NSObject, NSApplicationDelegate {
                           backing: .buffered, defer: false)
     let terminal = TerminalView(frame: NSRect(origin: .zero, size: SpikeAppDelegate.initialSize))
     let session = SSHTerminalSession()
-    let selfTest = CommandLine.arguments.contains("--self-test")
     private var connection: SSHConnection?
+    private var detachExited: Date?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setvbuf(stdout, nil, _IONBF, 0)
@@ -89,54 +117,79 @@ final class SpikeAppDelegate: NSObject, NSApplicationDelegate {
         traceRSS("window on screen")
         terminal.terminalDelegate = session
         session.onTitleChange = { [weak self] in self?.window.title = $0 }
-        Task { await self.connect() }
+
+        switch CommandLine.arguments.dropFirst().first {
+        case "--self-test": Task { await self.connect(selfTest: true) }
+        case "--eject-test": Task { await self.runEjectTest() }
+        case "--launch-check": Task { await self.runLaunchCheck() }
+        default: Task { await self.connect(selfTest: false) }
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
-    private func connect() async {
+    private func connect(selfTest: Bool) async {
         do {
             let target = try SpikeTarget()
             let connection = try await SSHConnection.connect(host: "127.0.0.1", port: target.port, username: target.user,
-                                                             auth: [.publicKey(.init(privateKey: target.key))],
-                                                             verifier: FingerprintVerifier(expected: target.fingerprint))
+                                                              auth: [.publicKey(.init(privateKey: target.key))],
+                                                              verifier: FingerprintVerifier(expected: target.fingerprint))
             self.connection = connection
             let dims = terminal.terminalDimensions
             let shell = try await connection.openShell(cols: dims.cols, rows: dims.rows)
             session.attach(shell, to: terminal)
             session.onDisconnect = { error in print(error.map { "disconnected: \($0)" } ?? "shell exited") }
             traceRSS("ssh connected + shell")
-            if selfTest { await self.runSelfTest() }
+            if selfTest { await runSelfTest() }
         } catch {
             print("connect failed: \(error)")
             if selfTest { exit(1) }
         }
     }
 
-    // MARK: - Self-test (A1 acceptance: window renders, typing works, phys_footprint ≤ 80 MB)
+    // MARK: - Shared test helpers
+
+    private func waitFor(_ what: String, timeout: TimeInterval = 15, _ condition: () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        print("  timeout waiting for \(what)")
+        return false
+    }
+
+    private func finish(_ label: String, _ checks: Checks) -> Never {
+        print("\(label) \(checks.failures == 0 ? "PASSED" : "FAILED (\(checks.failures))")")
+        exit(checks.failures == 0 ? 0 : 1)
+    }
+
+    /// Draws the view offscreen and looks for more than one colour: proof that AppKit paints the terminal.
+    private func rendersContent() -> Bool {
+        guard let bitmap = terminal.bitmapImageRepForCachingDisplay(in: terminal.bounds),
+              let pixels = bitmap.bitmapData, bitmap.bitsPerPixel == 32 else { return false }
+        terminal.cacheDisplay(in: terminal.bounds, to: bitmap)
+        var colours = Set<UInt32>()
+        for y in stride(from: 0, to: bitmap.pixelsHigh, by: 8) {
+            for x in stride(from: 0, to: bitmap.pixelsWide, by: 8) {
+                let o = y * bitmap.bytesPerRow + x * 4
+                colours.insert(UInt32(pixels[o]) << 24 | UInt32(pixels[o + 1]) << 16 | UInt32(pixels[o + 2]) << 8 | UInt32(pixels[o + 3]))
+            }
+        }
+        return colours.count > 1
+    }
+
+    // MARK: - A1 self-test (window renders, typing works, phys_footprint ≤ 80 MB)
 
     private func runSelfTest() async {
-        var failures = 0
-        func check(_ name: String, _ ok: Bool, _ detail: String = "") {
-            print("\(ok ? "✔" : "✘") \(name)\(detail.isEmpty ? "" : " — \(detail)")")
-            if !ok { failures += 1 }
-        }
+        var checks = Checks()
         func screen() -> String { terminal.visibleRowsText(0..<terminal.terminalDimensions.rows).joined(separator: "\n") }
-        func waitFor(_ what: String, timeout: TimeInterval = 15, _ condition: () -> Bool) async -> Bool {
-            let deadline = Date().addingTimeInterval(timeout)
-            while Date() < deadline {
-                if condition() { return true }
-                try? await Task.sleep(for: .milliseconds(50))
-            }
-            print("  timeout waiting for \(what)")
-            return false
-        }
 
         // A login shell may discard typeahead that lands before its first prompt: wait for output first.
         let dims = terminal.terminalDimensions
         let prompted = await waitFor("first prompt") { !screen().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        check("shell output reaches the screen (\(dims.cols)x\(dims.rows))", prompted)
-        guard prompted else { finish(failures) }
+        checks.check("shell output reaches the screen (\(dims.cols)x\(dims.rows))", prompted)
+        guard prompted else { finish("A1 SELF-TEST", checks) }
         try? await Task.sleep(for: .milliseconds(200))
 
         // The command line goes in through the view's inputSender (the paste path), the Return key through
@@ -145,7 +198,7 @@ final class SpikeAppDelegate: NSObject, NSApplicationDelegate {
         pressReturn()
         let expected = "SPIKE_OK 42 size=\(dims.rows) \(dims.cols)"
         let typed = await waitFor("echo output") { screen().contains(expected) }
-        check("typing works", typed, "\"\(expected)\" on screen: \(typed)")
+        checks.check("typing works", typed, "\"\(expected)\" on screen: \(typed)")
 
         // Memory at the standard window size, once idle. The gate is phys_footprint (Activity Monitor's Memory
         // column): `ps -o rss=` also counts ~50 MB of shared system-framework pages plus the window's 20 MB
@@ -170,13 +223,13 @@ final class SpikeAppDelegate: NSObject, NSApplicationDelegate {
         }
         if let bytes = currentFootprintBytes() {
             let mb = Double(bytes) / 1_048_576
-            check("phys_footprint ≤ 80 MB", bytes <= 80 * 1_048_576, String(format: "%.1f MB after %d s settled", mb, samples))
+            checks.check("phys_footprint ≤ 80 MB", bytes <= 80 * 1_048_576, String(format: "%.1f MB after %d s settled", mb, samples))
         } else {
-            check("phys_footprint ≤ 80 MB", false, "task_info unavailable")
+            checks.check("phys_footprint ≤ 80 MB", false, "task_info unavailable")
         }
 
         let rendered = rendersContent()
-        check("window renders", rendered, rendered ? "offscreen bitmap has text pixels" : "offscreen bitmap is blank")
+        checks.check("window renders", rendered, rendered ? "offscreen bitmap has text pixels" : "offscreen bitmap is blank")
 
         let before = terminal.terminalDimensions
         window.setContentSize(NSSize(width: 700, height: 420))
@@ -188,12 +241,12 @@ final class SpikeAppDelegate: NSObject, NSApplicationDelegate {
             terminal.inputSender.send(data: ArraySlice("stty size".utf8))
             pressReturn()
             let reached = await waitFor("stty after resize") { screen().contains("\(now.rows) \(now.cols)") }
-            check("resize reaches the PTY", reached, "\(before.cols)x\(before.rows) → \(now.cols)x\(now.rows)")
+            checks.check("resize reaches the PTY", reached, "\(before.cols)x\(before.rows) → \(now.cols)x\(now.rows)")
         } else {
-            check("resize reaches the PTY", false)
+            checks.check("resize reaches the PTY", false)
         }
         traceRSS("after resize")
-        finish(failures)
+        finish("A1 SELF-TEST", checks)
     }
 
     /// A real Return key event delivered to the view's keyDown.
@@ -205,24 +258,82 @@ final class SpikeAppDelegate: NSObject, NSApplicationDelegate {
         terminal.keyDown(with: event)
     }
 
-    /// Draws the view offscreen and looks for more than one colour: proof that AppKit paints the terminal.
-    private func rendersContent() -> Bool {
-        guard let bitmap = terminal.bitmapImageRepForCachingDisplay(in: terminal.bounds),
-              let pixels = bitmap.bitmapData, bitmap.bitsPerPixel == 32 else { return false }
-        terminal.cacheDisplay(in: terminal.bounds, to: bitmap)
-        var colours = Set<UInt32>()
-        for y in stride(from: 0, to: bitmap.pixelsHigh, by: 8) {
-            for x in stride(from: 0, to: bitmap.pixelsWide, by: 8) {
-                let o = y * bitmap.bytesPerRow + x * 4
-                colours.insert(UInt32(pixels[o]) << 24 | UInt32(pixels[o + 1]) << 16 | UInt32(pixels[o + 2]) << 8 | UInt32(pixels[o + 3]))
-            }
+    // MARK: - A7 eject-lock (lock fires within 1 s of detach)
+
+    private func runEjectTest() async {
+        var checks = Checks()
+        let image = URL(fileURLWithPath: ProcessInfo.processInfo.environment["SPIKE_DMG"] ?? "/tmp/sshailer-spike.dmg")
+        let volume = URL(fileURLWithPath: "/Volumes/SShailerSpike")
+        let vault = volume.appendingPathComponent("keys.ssvlt")
+        var mountedAt: Date?
+        var lockedAt: Date?
+        // A vault is "open" whenever its volume is mounted; the monitor's unmount callback is the lock.
+        let monitor = VolumeMonitor(
+            onMount: { url in if VolumeMonitor.path(vault.path, isOn: url) { mountedAt = Date() } },
+            onUnmount: { url in
+                print("  volume gone: \(url.path)")
+                if VolumeMonitor.path(vault.path, isOn: url) { lockedAt = Date() }
+            })
+        defer { withExtendedLifetime(monitor) {} }
+
+        do {
+            try? await runTool("/usr/bin/hdiutil", ["detach", volume.path]) // leftover from an earlier run
+            try await runTool("/usr/bin/hdiutil", ["create", "-size", "20m", "-fs", "APFS", "-volname", "SShailerSpike", "-ov", image.path])
+            try await runTool("/usr/bin/hdiutil", ["attach", "-nobrowse", "-mountpoint", volume.path, image.path])
+        } catch {
+            checks.check("disk image attached", false, "\(error)")
+            finish("A7 EJECT-TEST", checks)
         }
-        return colours.count > 1
+        let mounted = await waitFor("mount notification") { mountedAt != nil }
+        checks.check("mount notification", mounted, mountedAt == nil ? "" : "\(volume.path)")
+        try? Data("vault".utf8).write(to: vault)
+
+        // 1. Clean eject while the vault is open.
+        var detachStarted = Date()
+        Task.detached {
+            try? await runTool("/usr/bin/hdiutil", ["detach", volume.path])
+            await MainActor.run { self.detachExited = Date() }
+        }
+        _ = await waitFor("lock after detach") { lockedAt != nil }
+        _ = await waitFor("hdiutil exit") { self.detachExited != nil }
+        let detachMilliseconds = lockedAt.map { Int($0.timeIntervalSince(detachStarted) * 1000) }
+        checks.check("lock fires within 1 s of detach", detachMilliseconds.map { $0 <= 1000 } ?? false,
+                     detachMilliseconds.map { "\($0) ms after `hdiutil detach` started; hdiutil itself exited after \(Int((detachExited ?? detachStarted).timeIntervalSince(detachStarted) * 1000)) ms" } ?? "")
+
+        // 2. Forced eject with the vault file still open — the "drive pulled out" case.
+        do {
+            try await runTool("/usr/bin/hdiutil", ["attach", "-nobrowse", "-mountpoint", volume.path, image.path])
+        } catch {
+            checks.check("disk image re-attached", false, "\(error)")
+            finish("A7 EJECT-TEST", checks)
+        }
+        let remounted = await waitFor("second mount notification") { mountedAt.map { $0 > detachStarted } ?? false }
+        checks.check("re-attach after eject", remounted)
+        let handle = try? FileHandle(forWritingTo: vault)
+        lockedAt = nil
+        detachStarted = Date()
+        Task.detached { try? await runTool("/usr/bin/hdiutil", ["detach", "-force", volume.path]) }
+        _ = await waitFor("lock after forced detach") { lockedAt != nil }
+        let forceMilliseconds = lockedAt.map { Int($0.timeIntervalSince(detachStarted) * 1000) }
+        checks.check("lock fires within 1 s of forced detach with the vault open", forceMilliseconds.map { $0 <= 1000 } ?? false,
+                     forceMilliseconds.map { "\($0) ms" } ?? "")
+        try? handle?.close()
+        finish("A7 EJECT-TEST", checks)
     }
 
-    private func finish(_ failures: Int) -> Never {
-        print(failures == 0 ? "A1 SELF-TEST PASSED" : "A1 SELF-TEST FAILED (\(failures))")
-        exit(failures == 0 ? 0 : 1)
+    // MARK: - A8 launch check (launches from Finder: `open SShailer.app --args --launch-check`)
+
+    private func runLaunchCheck() async {
+        var checks = Checks()
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
+        terminal.feed(text: "SShailer \(version) launch check from \(Bundle.main.bundlePath)\r\n")
+        try? await Task.sleep(for: .milliseconds(500))
+        checks.check("running from an .app bundle", Bundle.main.bundleURL.pathExtension == "app", Bundle.main.bundlePath)
+        checks.check("window is on screen", window.isVisible)
+        let rendered = rendersContent()
+        checks.check("terminal paints", rendered, rendered ? "offscreen bitmap has text pixels" : "offscreen bitmap is blank")
+        traceRSS("launch check")
+        finish("A8 LAUNCH CHECK", checks)
     }
 }
 
