@@ -18,7 +18,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Unit tests
-        run: swift test
+        # Same cold-cache retry as scripts/build-app.sh.
+        run: |
+          swift build --build-tests || swift build --build-tests
+          swift test --skip-build
       - name: Build app + A8 budgets
         run: scripts/build-app.sh
 

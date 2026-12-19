@@ -8,7 +8,9 @@ cd "$(dirname "$0")/.."
 OUT="${1:-.build/app}"
 VERSION="${SSHAILER_VERSION:-0.1.0}"
 BUILD="${SSHAILER_BUILD:-1}"
-swift build -c release --product SShailer
+# A cold Clang module cache can make the first parallel build fail without a diagnostic (seen on
+# 3-core CI runners); the second run has the cache warm and succeeds.
+swift build -c release --product SShailer || swift build -c release --product SShailer
 APP="$OUT/SShailer.app"
 BIN="$APP/Contents/MacOS/SShailer"
 rm -rf "$APP"
