@@ -1,5 +1,5 @@
 // swift-tools-version: 6.1
-// SShailer — native macOS SSH/SFTP workspace. See docs/ and ~/.opencode/plan/sshailer-plan.md
+// SShailer — native macOS SSH/SFTP workspace. See README.md, CHANGELOG.md and docs/.
 import Foundation
 import PackageDescription
 

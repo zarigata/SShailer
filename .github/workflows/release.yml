@@ -1,0 +1,42 @@
+name: Release
+
+# Every push and pull request: unit tests + the A8 budgets (size, system libs only, launch check).
+# A v* tag additionally builds dist/SShailer-macos-arm64.zip and publishes the GitHub Release.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions: contents: read
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unit tests
+        run: swift test
+      - name: Build app + A8 budgets
+        run: scripts/build-app.sh
+
+  release:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-latest
+    permissions: contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Build artifact
+        run: scripts/release.sh "${GITHUB_REF_NAME#v}"
+      - name: GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/SShailer-macos-arm64.zip dist/SHA256SUMS \
+            --title "SShailer ${TAG#v}" --generate-notes \
+            --notes "$(cat .github/release-notes.md)"
