@@ -1,6 +1,7 @@
 import SwiftUI
 import Core
 import SwiftTerm
+import VaultCore
 
 /// Main window: host sidebar on the left, terminal tabs on the right.
 struct MainWindowView: View {
@@ -8,6 +9,7 @@ struct MainWindowView: View {
     @State private var selectedHostID: UUID?
     @State private var editingHost: HostProfile?
     @State private var showingKeys = false
+    @State private var showingVaults = false
     @State private var deletingHost: HostProfile?
     @State private var search = ""
     @State private var quickConnect = ""
@@ -25,6 +27,8 @@ struct MainWindowView: View {
             HostEditorView(host: host)
         }
         .sheet(isPresented: $showingKeys) { KeysView() }
+        .sheet(isPresented: $showingVaults) { VaultsView() }
+        .onReceive(NotificationCenter.default.publisher(for: .sshailerLockVault)) { _ in model.vaults.lock() }
         .sheet(item: model.prompts.presentation) { prompt in
             PromptSheet(prompt: prompt)
         }
@@ -61,6 +65,15 @@ struct MainWindowView: View {
                 .padding(8)
 
             List(selection: $selectedHostID) {
+                if !model.vaultHosts.isEmpty {
+                    Section("Vault") {
+                        ForEach(model.vaultHosts, id: \.profile.id) { entry in
+                            HostRow(host: entry.profile)
+                                .onTapGesture(count: 2) { connect(entry) }
+                                .contextMenu { Button("Connect") { connect(entry) } }
+                        }
+                    }
+                }
                 ForEach(model.hosts.groups, id: \.name) { group in
                     let hosts = filtered(group.hosts)
                     if !hosts.isEmpty {
@@ -102,6 +115,8 @@ struct MainWindowView: View {
                 Button { editingHost = HostProfile() } label: { Image(systemName: "plus") }
                     .help("Add host")
                 Button { showingKeys = true } label: { Image(systemName: "key") }
+                Button { showingVaults = true } label: { Image(systemName: "lock") }
+                    .help("Vaults")
                     .help("Keys")
                 Button {
                     if let host = selectedHostID.flatMap({ model.hosts.host(with: $0) }) { model.connect(to: host) }
@@ -110,6 +125,10 @@ struct MainWindowView: View {
                 .disabled(selectedHostID == nil)
             }
         }
+    }
+
+    private func connect(_ entry: VaultHost) {
+        model.connect(to: entry.profile, secrets: (entry.password, entry.keyPassphrase))
     }
 
     private func filtered(_ hosts: [HostProfile]) -> [HostProfile] {

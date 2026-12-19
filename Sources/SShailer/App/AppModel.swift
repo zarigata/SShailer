@@ -3,6 +3,7 @@ import Core
 import Observation
 import SSHCore
 import SwiftTerm
+import VaultCore
 
 /// The whole app state: hosts, settings, open tabs, prompts, and the one connection pool.
 @MainActor
@@ -10,6 +11,7 @@ import SwiftTerm
 final class AppModel {
     let hosts: HostStore
     let keys = KeyStore()
+    let vaults = VaultStore()
     let settings: SettingsStore
     let prompts = PromptCenter()
     let pool = ConnectionPool()
@@ -36,8 +38,8 @@ final class AppModel {
 
     /// Opens a new tab for the host and connects it.
     @discardableResult
-    func connect(to profile: HostProfile) -> SessionTab {
-        let tab = openTab(for: profile)
+    func connect(to profile: HostProfile, secrets: (password: Secret?, passphrase: Secret?) = (nil, nil)) -> SessionTab {
+        let tab = openTab(for: profile, secrets: secrets)
         tab.connect()
         return tab
     }
@@ -77,12 +79,17 @@ final class AppModel {
     // MARK: - Helpers
 
     /// Opens a new tab for the host without connecting.
+    /// Hosts in the open vault, for the sidebar's Vault section.
+    var vaultHosts: [VaultHost] {
+        (try? vaults.open?.hosts()) ?? []
+    }
+
     @discardableResult
-    func openTab(for profile: HostProfile) -> SessionTab {
+    func openTab(for profile: HostProfile, secrets: (password: Secret?, passphrase: Secret?) = (nil, nil)) -> SessionTab {
         let s = settings.value
         let font = NSFont(name: s.fontName, size: s.fontSize) ?? NSFont.monospacedSystemFont(ofSize: s.fontSize, weight: .regular)
         let tab = SessionTab(host: profile, pool: pool, prompts: prompts, knownHosts: knownHosts,
-                             font: font, scrollbackLines: s.scrollbackLines)
+                             font: font, scrollbackLines: s.scrollbackLines, secrets: secrets)
         TerminalTheme.named(s.theme).apply(to: tab.terminal)
         tabs.append(tab)
         selectedTabID = tab.id

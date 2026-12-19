@@ -11,6 +11,9 @@ BIN="$APP/Contents/MacOS/SShailer"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 cp .build/release/SShailer "$BIN"
+# Xcode's release default (Strip Style "Non-global Symbols"): keeps global names for crash reports,
+# removes local symbols. 12.5 MB → 7.9 MB, which leaves room for SFTP, the Copilot panel and the rest.
+strip -x "$BIN"
 cat > "$APP/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

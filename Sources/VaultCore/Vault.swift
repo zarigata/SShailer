@@ -9,7 +9,9 @@ import Foundation
 /// header (binary plist, plaintext) | payload (AES-256-GCM combined box over a binary plist of
 /// `[VaultRecord]`, authenticated with the header bytes). The master key is random and never stored:
 /// each wrapper (password or recovery phrase) holds a copy sealed under its own derived key.
-public final class Vault {
+/// Not thread safe: callers serialize access (the app keeps its vault on the main actor). `Sendable`
+/// only lets the main actor await the Argon2 wrapper, which runs off the actor meanwhile.
+public final class Vault: @unchecked Sendable {
     public let url: URL
     public private(set) var header: VaultHeader
     public private(set) var records: [VaultRecord] = []

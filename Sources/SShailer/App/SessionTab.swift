@@ -28,13 +28,16 @@ final class SessionTab: Identifiable {
     private let pool: ConnectionPool
     private let prompts: PromptCenter
     private let knownHosts: KnownHostsStore
+    private let secrets: (password: Secret?, passphrase: Secret?)
     private var connectTask: Task<Void, Never>?
     private var lease: ConnectionPool.Key?
 
     init(host: HostProfile, pool: ConnectionPool, prompts: PromptCenter, knownHosts: KnownHostsStore,
-         font: NSFont, scrollbackLines: Int) {
+         font: NSFont, scrollbackLines: Int, secrets: (password: Secret?, passphrase: Secret?) = (nil, nil)) {
         id = UUID()
         self.host = host
+        // Secrets from an unlocked vault (nil for ordinary hosts, which read the Keychain below).
+        self.secrets = secrets
         self.pool = pool
         self.prompts = prompts
         self.knownHosts = knownHosts
@@ -82,12 +85,13 @@ final class SessionTab: Identifiable {
     // MARK: - Connection flow
 
     private func establish() async {
-        // Saved secrets come from the Keychain; a wrong one still gets a prompt below.
+        // Saved secrets come from the vault (for vault hosts) or the Keychain; a wrong one still gets a prompt below.
         let keyPaths = host.auth.compactMap { if case .keyFile(let path) = $0 { return path } else { return nil } }
-        var password: Secret? = host.auth.contains(.password) ? HostSecrets.get(.password, host: host) : nil
+        var password: Secret? = secrets.password ?? (host.auth.contains(.password) ? HostSecrets.get(.password, host: host) : nil)
         // A passphrase is saved per key (fingerprint) and, for older hosts, per host.
-        var passphrase: Secret? = keyPaths.isEmpty ? nil
-            : HostSecrets.get(.passphrase, host: host) ?? keyPaths.lazy.compactMap(KeySecrets.passphrase(forFileAt:)).first
+        var passphrase: Secret? = secrets.passphrase
+            ?? (keyPaths.isEmpty ? nil
+                : HostSecrets.get(.passphrase, host: host) ?? keyPaths.lazy.compactMap(KeySecrets.passphrase(forFileAt:)).first)
         var askedPassword = false
         var askedPassphrase = false
         // shortcut: a password or passphrase needed mid-handshake costs a second connect (SSHCore takes
