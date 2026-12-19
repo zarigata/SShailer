@@ -9,6 +9,7 @@ import SwiftTerm
 @Observable
 final class AppModel {
     let hosts: HostStore
+    let keys = KeyStore()
     let settings: SettingsStore
     let prompts = PromptCenter()
     let pool = ConnectionPool()

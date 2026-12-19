@@ -83,9 +83,11 @@ final class SessionTab: Identifiable {
 
     private func establish() async {
         // Saved secrets come from the Keychain; a wrong one still gets a prompt below.
+        let keyPaths = host.auth.compactMap { if case .keyFile(let path) = $0 { return path } else { return nil } }
         var password: Secret? = host.auth.contains(.password) ? HostSecrets.get(.password, host: host) : nil
-        var passphrase: Secret? = host.auth.contains { if case .keyFile = $0 { true } else { false } }
-            ? HostSecrets.get(.passphrase, host: host) : nil
+        // A passphrase is saved per key (fingerprint) and, for older hosts, per host.
+        var passphrase: Secret? = keyPaths.isEmpty ? nil
+            : HostSecrets.get(.passphrase, host: host) ?? keyPaths.lazy.compactMap(KeySecrets.passphrase(forFileAt:)).first
         var askedPassword = false
         var askedPassphrase = false
         // shortcut: a password or passphrase needed mid-handshake costs a second connect (SSHCore takes
@@ -125,7 +127,13 @@ final class SessionTab: Identifiable {
                 case .passphrase(let secret, let remember):
                     askedPassphrase = true
                     passphrase = secret
-                    if remember { HostSecrets.set(secret, kind: .passphrase, host: host) } else { HostSecrets.forget(.passphrase, host: host) }
+                    if remember {
+                        HostSecrets.set(secret, kind: .passphrase, host: host)
+                        KeySecrets.remember(secret, keyPaths: keyPaths)
+                    } else {
+                        HostSecrets.forget(.passphrase, host: host)
+                        KeySecrets.forget(keyPaths: keyPaths)
+                    }
                 }
             }
         }

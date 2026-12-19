@@ -360,6 +360,28 @@ func keys() async {
         }
     } else { print("• no PuTTY samples in \(work)") }
 
+    // Directory scan and file writing (the Keys UI builds on these).
+    let found = SSHKey.keys(in: URL(fileURLWithPath: work))
+    check("scan lists the PuTTY samples", found.count == converted.count && found.allSatisfy(\.isPPK), "\(found.count) files")
+    do {
+        let dir = URL(fileURLWithPath: work).deletingLastPathComponent().appendingPathComponent("keys-scratch")
+        try? FileManager.default.removeItem(at: dir)
+        let made = try SSHKey.generate(.ed25519, comment: "sshail write", passphrase: nil)
+        let target = dir.appendingPathComponent("scratch_key")
+        try SSHKey.write(privateKey: made.privateKeyPEM, publicKeyLine: made.publicKeyLine, to: target)
+        let mode = (try? FileManager.default.attributesOfItem(atPath: target.path)[.posixPermissions] as? Int) ?? 0
+        let listed = SSHKey.keys(in: dir).map(\.url.lastPathComponent)
+        check("write 0600 + .pub, then listed", mode & 0o777 == 0o600 && listed == ["scratch_key"], "mode \(String(mode & 0o777, radix: 8)), listed \(listed)")
+        let locked = try SSHKey.generate(.ed25519, comment: "sshail locked", passphrase: Secret("secret123"))
+        try SSHKey.write(privateKey: locked.privateKeyPEM, publicKeyLine: locked.publicKeyLine, to: dir.appendingPathComponent("locked"))
+        let scanned = SSHKey.keys(in: dir).first { $0.url.lastPathComponent == "locked" }?.info
+        check("scan describes an encrypted key by its .pub", scanned?.isEncrypted == true && scanned?.publicKeyLine == locked.publicKeyLine, scanned?.summary ?? "missing")
+        do {
+            try SSHKey.write(privateKey: made.privateKeyPEM, publicKeyLine: made.publicKeyLine, to: target)
+            check("write never replaces a key", false)
+        } catch KeyOpsError.fileExists { check("write never replaces a key", true) }
+    } catch { check("write", false, "\(error)") }
+
     // Log in with a converted key: the public line goes into the spike's authorized_keys.
     if let port = env["SPIKE_PORT"].flatMap(Int.init), let user = env["SPIKE_USER"], let authorized = env["SPIKE_AUTHORIZED_KEYS"],
        let plain = converted.first(where: { !$0.name.contains("encrypted") }) {

@@ -12,6 +12,7 @@ public enum KeyOpsError: Error, CustomStringConvertible, Equatable {
     case malformed(String)
     case badPassphrase
     case crypto(String)
+    case fileExists(String)
 
     public var description: String {
         switch self {
@@ -19,6 +20,7 @@ public enum KeyOpsError: Error, CustomStringConvertible, Equatable {
         case .malformed(let what): return "malformed key: \(what)"
         case .badPassphrase: return "wrong passphrase"
         case .crypto(let detail): return "crypto error: \(detail)"
+        case .fileExists(let path): return "already exists: \(path)"
         }
     }
 }
@@ -129,6 +131,70 @@ public enum SSHKey {
         let key = try rebuildKey(algorithm: file.algorithm, privateBlob: plaintext, publicBlob: file.publicBlob)
         defer { EVP_PKEY_free(key) }
         return try writePEM(key, passphrase: file.isEncrypted ? passphrase : nil)
+    }
+
+    // MARK: - Files
+
+    /// A private key file on disk.
+    public struct FileKey: Identifiable, Sendable {
+        public let url: URL
+        public let info: KeyInfo
+        public var id: URL { url }
+        /// A PuTTY file: libssh2 cannot read it, convert it first.
+        public var isPPK: Bool { url.pathExtension.lowercased() == "ppk" }
+    }
+
+    /// A PEM / OpenSSH private key or a PuTTY key file (a public key line is not).
+    public static func isPrivateKey(_ data: Data) -> Bool {
+        let head = String(decoding: data.prefix(64), as: UTF8.self)
+        return head.contains("PRIVATE KEY-----") || head.hasPrefix("PuTTY-User-Key-File-")
+    }
+
+    /// Every private key directly inside `directory` (no recursion). An encrypted key is described by
+    /// its `.pub` sibling, since its own public half needs the passphrase.
+    /// shortcut: an encrypted key without a `.pub` sibling is not listed, upgrade when a key list without
+    /// public halves is needed.
+    public static func keys(in directory: URL) -> [FileKey] {
+        let items = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey])) ?? []
+        return items.compactMap { url -> FileKey? in
+            let isRegular = (try? url.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
+            guard isRegular, let data = try? Data(contentsOf: url), isPrivateKey(data) else { return nil }
+            do {
+                return FileKey(url: url, info: try inspect(data))
+            } catch KeyOpsError.badPassphrase {
+                guard var info = (try? Data(contentsOf: URL(fileURLWithPath: url.path + ".pub"))).flatMap({ try? inspect($0) }) else { return nil }
+                info.isEncrypted = true
+                return FileKey(url: url, info: info)
+            } catch {
+                return nil
+            }
+        }
+    }
+
+    /// Writes a private key (0600) and its `.pub` next to it. Never replaces an existing private key.
+    public static func write(privateKey pem: Data, publicKeyLine: String, to url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+        guard fd >= 0 else {
+            if errno == EEXIST { throw KeyOpsError.fileExists(url.path) }
+            throw KeyOpsError.crypto("writing \(url.lastPathComponent): \(String(cString: strerror(errno)))")
+        }
+        defer { close(fd) }
+        try pem.withUnsafeBytes { buffer in
+            var offset = 0
+            while offset < buffer.count {
+                let written = Darwin.write(fd, buffer.baseAddress!.advanced(by: offset), buffer.count - offset)
+                guard written > 0 else { throw KeyOpsError.crypto("writing \(url.lastPathComponent): \(String(cString: strerror(errno)))") }
+                offset += written
+            }
+        }
+        // The public half carries no secret; a stale `.pub` of the same name belongs to a key that is gone.
+        let pub = Data((publicKeyLine + "\n").utf8)
+        let pubFD = open(url.path + ".pub", O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+        guard pubFD >= 0 else { throw KeyOpsError.crypto("writing \(url.lastPathComponent).pub: \(String(cString: strerror(errno)))") }
+        defer { close(pubFD) }
+        _ = pub.withUnsafeBytes { Darwin.write(pubFD, $0.baseAddress, $0.count) }
     }
 
     private static func decryptV3(_ file: PPKFile, passphrase: Secret) async throws -> Data {

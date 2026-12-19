@@ -7,6 +7,7 @@ struct MainWindowView: View {
     @Environment(AppModel.self) private var model
     @State private var selectedHostID: UUID?
     @State private var editingHost: HostProfile?
+    @State private var showingKeys = false
     @State private var deletingHost: HostProfile?
     @State private var search = ""
     @State private var quickConnect = ""
@@ -23,6 +24,7 @@ struct MainWindowView: View {
         .sheet(item: $editingHost) { host in
             HostEditorView(host: host)
         }
+        .sheet(isPresented: $showingKeys) { KeysView() }
         .sheet(item: model.prompts.presentation) { prompt in
             PromptSheet(prompt: prompt)
         }
@@ -77,6 +79,21 @@ struct MainWindowView: View {
                         }
                     }
                 }
+                let keys = model.keys.keys
+                if !keys.isEmpty {
+                    Section("Keys") {
+                        ForEach(keys) { key in
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(key.url.lastPathComponent)
+                                Text("\(key.info.kind.rawValue) \(key.info.fingerprint)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 2)
+                            .onTapGesture(count: 2) { showingKeys = true }
+                        }
+                    }
+                }
             }
             .searchable(text: $search, placement: .sidebar, prompt: "Filter hosts")
         }
@@ -84,6 +101,8 @@ struct MainWindowView: View {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button { editingHost = HostProfile() } label: { Image(systemName: "plus") }
                     .help("Add host")
+                Button { showingKeys = true } label: { Image(systemName: "key") }
+                    .help("Keys")
                 Button {
                     if let host = selectedHostID.flatMap({ model.hosts.host(with: $0) }) { model.connect(to: host) }
                 } label: { Image(systemName: "bolt.horizontal") }

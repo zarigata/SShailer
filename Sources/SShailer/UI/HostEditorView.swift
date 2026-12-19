@@ -99,15 +99,24 @@ struct HostEditorView: View {
             TextField("~/.ssh/id_ed25519", text: Binding(
                 get: { if case .keyFile(let path) = method.wrappedValue { return path } else { return "" } },
                 set: { method.wrappedValue = .keyFile(path: $0) }))
-            Button("Choose…") {
-                let panel = NSOpenPanel()
-                panel.allowsMultipleSelection = false
-                panel.canChooseDirectories = false
-                panel.directoryURL = URL(fileURLWithPath: NSHomeDirectory() + "/.ssh", isDirectory: true)
-                if panel.runModal() == .OK, let url = panel.url {
-                    method.wrappedValue = .keyFile(path: url.path)
+            Menu("Choose…") {
+                ForEach(model.keys.keys.filter { !$0.isPPK }) { key in
+                    Button(key.url.lastPathComponent) { method.wrappedValue = .keyFile(path: key.url.path) }
                 }
+                Divider()
+                Button("Other file…") { chooseKeyFile(method) }
             }
+            .fixedSize()
+        }
+    }
+
+    private func chooseKeyFile(_ method: Binding<AuthChoice>) {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.directoryURL = URL(fileURLWithPath: NSHomeDirectory() + "/.ssh", isDirectory: true)
+        if panel.runModal() == .OK, let url = panel.url {
+            method.wrappedValue = .keyFile(path: url.path)
         }
     }
 
