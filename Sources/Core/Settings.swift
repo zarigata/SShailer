@@ -1,7 +1,6 @@
 import Foundation
 
-/// A JSON document on disk, written atomically: temp file → fsync → rename → fsync directory.
-/// A crash or a pulled USB stick can never leave a half-written file behind.
+/// A JSON document on disk, written atomically (see `AtomicFile`).
 public final class JSONFile: Sendable {
     public let url: URL
     private let encoder = JSONEncoder()
@@ -20,7 +19,14 @@ public final class JSONFile: Sendable {
     }
 
     public func save<T: Encodable>(_ value: T) throws {
-        let data = try encoder.encode(value)
+        try AtomicFile.write(try encoder.encode(value), to: url)
+    }
+}
+
+/// Atomic file write: temp file in the target directory → fsync → rename → fsync directory.
+/// A crash or a pulled USB stick can never leave a half-written file behind.
+public enum AtomicFile {
+    public static func write(_ data: Data, to url: URL) throws {
         let directory = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let temporary = directory.appendingPathComponent(".\(url.lastPathComponent).\(getpid()).tmp")

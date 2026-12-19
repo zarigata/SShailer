@@ -88,6 +88,7 @@ let package = Package(
             .product(name: "OpenSSL", package: "openssl-spm"), // only for OPENSSL_init_crypto flags
         ]),
         .target(name: "VaultCore", dependencies: [
+            "Core",
             .product(name: "SwiftArgon2", package: "argon2-swift"),
         ]),
         // Glue between SSHCore shell channels and SwiftTerm views (one session = one terminal tab).

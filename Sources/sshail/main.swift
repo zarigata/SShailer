@@ -401,6 +401,131 @@ func keys() async {
     exit(ok ? 0 : 1)
 }
 
+/// Phase 4: the vault format. Recovery phrases (BIP39 vectors), password and phrase wrappers, wrong
+/// secrets, damaged files, merging two copies and the rolling backups. Files go to `SPIKE_VAULT_DIR`
+/// (default: the spike directory's `vault-scratch/`, wiped at start and at the end).
+func vault() async {
+    setvbuf(stdout, nil, _IONBF, 0)
+    var ok = true
+    func check(_ name: String, _ passed: Bool, _ detail: String = "") {
+        print("\(passed ? "✔" : "✘") \(name)\(detail.isEmpty ? "" : " — \(detail)")")
+        if !passed { ok = false }
+    }
+    /// Opens with a password; "opened" or the error text.
+    func opens(_ url: URL, password: String) async -> String {
+        do { _ = try await Vault.open(url: url, password: Secret(password)); return "opened" }
+        catch { return "\(error)" }
+    }
+    func opens(_ url: URL, mnemonic: String) async -> String {
+        do { _ = try Vault.open(url: url, mnemonic: mnemonic); return "opened" }
+        catch { return "\(error)" }
+    }
+    let env = ProcessInfo.processInfo.environment
+    let work = URL(fileURLWithPath: env["SPIKE_VAULT_DIR"]
+                   ?? "/private/var/folders/r9/v9c6g1r94hn61fjnsf_q_3440000gn/T/opencode/sshailer-spike/vault-scratch", isDirectory: true)
+    let fm = FileManager.default
+    try? fm.removeItem(at: work)
+    try? fm.createDirectory(at: work, withIntermediateDirectories: true)
+    let file = work.appendingPathComponent("usb.ssvlt")
+
+    // Recovery phrase (BIP39 test vector: 256 zero bits, passphrase "TREZOR").
+    let zeroPhrase = Array(repeating: "abandon", count: 23).joined(separator: " ") + " art"
+    do {
+        let seed = try Mnemonic.seed(phrase: Mnemonic.validated("  " + zeroPhrase.uppercased() + "\n"), passphrase: "TREZOR")
+        let hex = seed.prefix(16).map { String(format: "%02x", $0) }.joined()
+        check("BIP39 vector (24 words + 25th word)", hex == "bda85446c68413707090a52022edd26a", hex)
+        let fresh = Mnemonic.generate()
+        check("BIP39 generate validates", (try? Mnemonic.validated(fresh))?.count == 24 && fresh.split(separator: " ").count == 24)
+        check("BIP39 checksum rejects a changed word", (try? Mnemonic.validated(String(zeroPhrase.dropLast(3)) + " abandon")) == nil)
+        check("BIP39 rejects 23 words", (try? Mnemonic.validated(String(zeroPhrase.dropLast(4)))) == nil)
+    } catch { check("BIP39 vector", false, "\(error)") }
+    check("Argon2id RFC 9106 vector", await VaultKDF.rfc9106VectorMatches())
+
+    // Create with both wrappers, store a host (with its password) and a key, reopen.
+    let host = VaultHost(profile: HostProfile(name: "edge", hostname: "10.0.0.5", username: "root",
+                                              auth: [.agent, .keyFile(path: "~/.ssh/id_ed25519")]), password: Secret("pw"))
+    let key = VaultKey(name: "id_ed25519", privateKey: Data("-----BEGIN OPENSSH PRIVATE KEY-----\nxx\n-----END OPENSSH PRIVATE KEY-----\n".utf8),
+                       passphrase: Secret("kp"), publicKeyLine: "ssh-ed25519 AAAATEST")
+    let phrase = Mnemonic.generate()
+    do {
+        let created = try await Vault.create(url: file, name: "Spike", password: Secret("hunter2"), mnemonic: phrase, kdf: .fast)
+        try created.upsert(host)
+        try created.upsert(key)
+        try created.save()
+        let reopened = try await Vault.open(url: file, password: Secret("hunter2"))
+        let size = (try? fm.attributesOfItem(atPath: file.path)[.size]) ?? 0
+        check("create, save, reopen with password", try reopened.hosts() == [host] && reopened.keys() == [key]
+              && reopened.header.vaultID == created.header.vaultID, "\(reopened.records.count) records, \(size) bytes")
+        check("file starts with the vault magic", Array((try? Data(contentsOf: file))?.prefix(VaultInfo.formatMagic.count) ?? Data()) == VaultInfo.formatMagic)
+        check("25th word matters", (try? Vault.open(url: file, mnemonic: phrase, passphrase: "x")) == nil)
+    } catch { check("create, save, reopen with password", false, "\(error)") }
+    check("wrong password rejected", await opens(file, password: "nope") == "\(VaultError.wrongSecret)")
+
+    do {
+        let byPhrase = try Vault.open(url: file, mnemonic: phrase)
+        check("reopen with the recovery phrase", try byPhrase.hosts() == [host] && byPhrase.header.wrappers.count == 2)
+        try byPhrase.revokeWrapper(.password)
+        try byPhrase.save()
+        check("revoked wrapper no longer opens", await opens(file, password: "hunter2") == "\(VaultError.noWrapper)")
+        do { try byPhrase.revokeWrapper(.mnemonic); check("last wrapper stays", false, "removed") }
+        catch VaultError.lastWrapper { check("last wrapper stays", true) }
+        catch { check("last wrapper stays", false, "\(error)") }
+        try await byPhrase.add(password: Secret("new-pass"), kdf: .fast)
+        try byPhrase.save()
+        check("new password wrapper opens", await opens(file, password: "new-pass") == "opened")
+    } catch { check("wrappers", false, "\(error)") }
+
+    // Two copies drift apart: one adds a host, the other deletes the key. Merging gives both changes.
+    do {
+        let copyA = work.appendingPathComponent("a.ssvlt"), copyB = work.appendingPathComponent("b.ssvlt")
+        try fm.copyItem(at: file, to: copyA)
+        try fm.copyItem(at: file, to: copyB)
+        let a = try Vault.open(url: copyA, mnemonic: phrase)
+        let b = try await Vault.open(url: copyB, password: Secret("new-pass"))
+        try a.upsert(VaultHost(profile: HostProfile(name: "lab", hostname: "10.0.0.6", username: "admin")))
+        try a.save()
+        b.delete(id: key.id)
+        try b.save()
+        let merged = try Vault.open(url: copyA, mnemonic: phrase)
+        let other = try await Vault.open(url: copyB, password: Secret("new-pass"))
+        merged.merge(other)
+        try merged.save()
+        let names = try merged.hosts().map(\.profile.name).sorted()
+        let liveKeys = try merged.keys()
+        check("merge two copies (union, tombstone)", names == ["edge", "lab"] && liveKeys.isEmpty
+              && merged.records.contains { $0.id == key.id && $0.deletedAt != nil }, "\(names), \(merged.records.count) records")
+        check("merge keeps the clock monotonic", merged.header.clock > a.header.clock && merged.header.clock >= b.header.clock,
+              "\(a.header.clock) / \(b.header.clock) → \(merged.header.clock)")
+    } catch { check("merge two copies", false, "\(error)") }
+
+    // Damaged files must fail cleanly.
+    let good = (try? Data(contentsOf: file)) ?? Data()
+    var tampered = good
+    if !tampered.isEmpty { tampered[tampered.count - 1] ^= 0xff } // GCM tag
+    var badVersion = good
+    if badVersion.count > VaultInfo.formatMagic.count { badVersion[VaultInfo.formatMagic.count] = 9 }
+    let cases: [(String, Data)] = [("empty file", Data()), ("random bytes", Data((0..<64).map { _ in UInt8.random(in: 0...255) })),
+                                   ("truncated", Data(good.prefix(20))), ("version 9", badVersion), ("flipped payload tag", tampered)]
+    for (name, data) in cases {
+        let url = work.appendingPathComponent("damaged.ssvlt")
+        try? data.write(to: url)
+        let result = await opens(url, password: "new-pass")
+        check("damaged: \(name)", result != "opened", result)
+    }
+
+    // Rolling backups: `.1` is the previous version, `.3` the oldest of three.
+    let backups = (1...3).map { fm.fileExists(atPath: "\(file.path).\($0)") }
+    check("three rolling backups", backups.allSatisfy { $0 }, "\(backups)")
+    // Saves on `file`: create (no records) → records → password revoked → new password.
+    let older = await opens(URL(fileURLWithPath: file.path + ".1"), mnemonic: phrase)
+    let oldest = await opens(URL(fileURLWithPath: file.path + ".2"), password: "hunter2")
+    let first = await opens(URL(fileURLWithPath: file.path + ".3"), password: "hunter2")
+    check("backups hold the older versions", older == "opened" && oldest == "opened" && first == "opened", "\(older) / \(oldest) / \(first)")
+    try? fm.removeItem(at: work)
+    print(ok ? "VAULT SELF-TEST PASSED" : "VAULT SELF-TEST FAILED")
+    exit(ok ? 0 : 1)
+}
+
 let args = CommandLine.arguments
 if args.count > 1, args[1] == "smoke" {
     await smoke()
@@ -410,10 +535,13 @@ if args.count > 1, args[1] == "smoke" {
     keychain()
 } else if args.count > 1, args[1] == "keys" {
     await keys()
+} else if args.count > 1, args[1] == "vault" {
+    await vault()
 } else {
     print("usage: sshail smoke   (env: SPIKE_PORT SPIKE_USER SPIKE_KEY SPIKE_FINGERPRINT SPIKE_DIR [SSH_AUTH_SOCK])")
     print("       sshail kdf     (Argon2id timing for the vault profiles; run the release build)")
     print("       sshail keychain (Keychain round trip; run the release build)")
     print("       sshail keys     (generate + inspect + PuTTY import; env: SPIKE_PPK_DIR [SPIKE_PORT SPIKE_USER SPIKE_FINGERPRINT SPIKE_AUTHORIZED_KEYS])")
+    print("       sshail vault    (vault format self-test; env: SPIKE_VAULT_DIR)")
     print("libssh2 \(LibSSH2.version), \(LibSSH2.openSSLVersion)")
 }
