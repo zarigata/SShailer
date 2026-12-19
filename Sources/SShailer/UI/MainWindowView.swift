@@ -1,0 +1,110 @@
+import SwiftUI
+import Core
+import SwiftTerm
+
+/// Main window: host sidebar on the left, terminal tabs on the right.
+struct MainWindowView: View {
+    @Environment(AppModel.self) private var model
+    @State private var selectedHostID: UUID?
+    @State private var editingHost: HostProfile?
+    @State private var deletingHost: HostProfile?
+    @State private var search = ""
+    @State private var quickConnect = ""
+    @FocusState private var quickConnectFocused: Bool
+
+    var body: some View {
+        @Bindable var model = model
+        NavigationSplitView {
+            sidebar
+                .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 420)
+        } detail: {
+            WorkspaceView()
+        }
+        .sheet(item: $editingHost) { host in
+            HostEditorView(host: host)
+        }
+        .sheet(item: model.prompts.presentation) { prompt in
+            PromptSheet(prompt: prompt)
+        }
+        .confirmationDialog("Delete “\(deletingHost?.displayName ?? "")”?",
+                            isPresented: Binding(get: { deletingHost != nil }, set: { if !$0 { deletingHost = nil } }),
+                            titleVisibility: .visible) {
+            Button("Delete", role: .destructive) {
+                if let host = deletingHost { model.hosts.delete(id: host.id) }
+                deletingHost = nil
+            }
+        } message: {
+            Text("The host is removed from the sidebar. Its entry in known_hosts stays.")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .sshailerFocusQuickConnect)) { _ in
+            quickConnectFocused = true
+        }
+        .task { model.windowReady() }
+    }
+
+    // MARK: - Sidebar
+
+    private var sidebar: some View {
+        VStack(spacing: 0) {
+            TextField("Quick Connect: user@host:port", text: $quickConnect)
+                .textFieldStyle(.roundedBorder)
+                .focused($quickConnectFocused)
+                .onSubmit {
+                    model.quickConnect(quickConnect)
+                    quickConnect = ""
+                }
+                .padding(8)
+
+            List(selection: $selectedHostID) {
+                ForEach(model.hosts.groups, id: \.name) { group in
+                    let hosts = filtered(group.hosts)
+                    if !hosts.isEmpty {
+                        Section(group.name) {
+                            ForEach(hosts) { host in
+                                HostRow(host: host)
+                                    .tag(host.id)
+                                    .onTapGesture(count: 2) { model.connect(to: host) }
+                                    .contextMenu {
+                                        Button("Connect") { model.connect(to: host) }
+                                        Button("Edit…") { editingHost = host }
+                                        Divider()
+                                        Button("Delete…", role: .destructive) { deletingHost = host }
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+            .searchable(text: $search, placement: .sidebar, prompt: "Filter hosts")
+        }
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button { editingHost = HostProfile() } label: { Image(systemName: "plus") }
+                    .help("Add host")
+                Button {
+                    if let host = selectedHostID.flatMap({ model.hosts.host(with: $0) }) { model.connect(to: host) }
+                } label: { Image(systemName: "bolt.horizontal") }
+                .help("Connect")
+                .disabled(selectedHostID == nil)
+            }
+        }
+    }
+
+    private func filtered(_ hosts: [HostProfile]) -> [HostProfile] {
+        search.isEmpty ? hosts : model.hosts.search(search)
+    }
+}
+
+struct HostRow: View {
+    let host: HostProfile
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(host.displayName)
+            Text(host.endpoint)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
+    }
+}

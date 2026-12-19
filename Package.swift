@@ -80,6 +80,8 @@ let package = Package(
         ),
 
         // MARK: Swift modules
+        // Saved hosts and settings: records, JSON persistence, no UI.
+        .target(name: "Core"),
         .target(name: "SSHCore", dependencies: [
             "libssh2",
             .product(name: "OpenSSL", package: "openssl-spm"), // only for OPENSSL_init_crypto flags
@@ -96,10 +98,11 @@ let package = Package(
         .target(name: "AgentKit"),
         // AI Copilot backends: Ollama (native NDJSON) and any OpenAI-compatible endpoint (SSE).
         .target(name: "AIKit"),
-        .executableTarget(name: "SShailer", dependencies: ["SSHCore", "VaultCore", "TerminalKit", "AgentKit", "AIKit"]),
+        .executableTarget(name: "SShailer", dependencies: ["Core", "SSHCore", "VaultCore", "TerminalKit", "AgentKit", "AIKit"]),
         .executableTarget(name: "sshail", dependencies: ["SSHCore", "VaultCore"]),
 
         // MARK: Tests
+        .testTarget(name: "CoreTests", dependencies: ["Core"], swiftSettings: testingSwiftSettings, linkerSettings: testingLinkerSettings),
         .testTarget(name: "SSHCoreTests", dependencies: ["SSHCore"], swiftSettings: testingSwiftSettings, linkerSettings: testingLinkerSettings),
         .testTarget(name: "AgentKitTests", dependencies: ["AgentKit"], swiftSettings: testingSwiftSettings, linkerSettings: testingLinkerSettings),
         .testTarget(name: "VaultCoreTests", dependencies: ["VaultCore"], swiftSettings: testingSwiftSettings, linkerSettings: testingLinkerSettings),
