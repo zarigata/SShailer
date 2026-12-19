@@ -195,3 +195,69 @@ a few seconds. Sampling once a second until two samples differ by less than 1 MB
 5. `OPENSSL_init_crypto` now passes `OPENSSL_INIT_NO_LOAD_CONFIG` as well as `NO_ATEXIT`: libssh2 needs
    only built-in default-provider algorithms, so `openssl.cnf` and any provider/engine it pulls in
    are skipped.
+
+# A2 spike results — libssh2 identity (plan Appendix A, A2)
+
+Date: 19 Dec 2026. No code needed; a check of the vendored tree that Phase 0 already built on.
+
+| Check | Result |
+|---|---|
+| `#define LIBSSH2_VERSION` | `"1.11.1"` at `Vendor/libssh2/include/libssh2.h:51` |
+| `Vendor/libssh2/VERSION` | `libssh2 1.11.1`, source `https://www.libssh2.org/download/libssh2-1.11.1.tar.gz`, SHA-256 `d9ec76cb…cabf658f7` |
+| `#include <libssh2.h>` compiles from Swift | ✔ `SSHCore` imports the `libssh2` SPM target; every build since Phase 0 |
+| runtime version | `sshail` with no arguments prints `libssh2 1.11.1, OpenSSL 3.6.2 7 Apr 2026` |
+
+The plan named the header `Vendor/libssh2/src/libssh2.h`; the vendored tree keeps the upstream
+`src/` + `include/` layout, so the public header is under `include/`. Acceptance met.
+
+# A5 spike results — vault KDF (plan Appendix A, A5)
+
+Date: 19 Dec 2026. Same machine (Apple M5: 4 performance + 6 efficiency cores, 16 GB).
+
+What was built: `VaultCore/KDF.swift` — `KDFParameters` (Argon2id cost stored in the vault header)
+and `VaultKDF.derive(password:salt:parameters:)` over `mimiclone/argon2-swift` 1.0.4 (pure Swift 6).
+`sshail kdf` runs the RFC 9106 test vector, then times each profile five times; release build only
+(debug is 20–100x slower without `-O`). Reproduce: `swift build -c release --product sshail && .build/release/sshail kdf`.
+
+## Result
+
+**RFC 9106 §5.3 Argon2id vector passes** (m=32 KiB, t=3, p=4, tag `0d 64 0d f5 … 01 e6 59`): the
+library computes standard values, so a vault is not tied to this implementation.
+
+| Profile | Memory | t | p | min | median | max | Gate |
+|---|---|---|---|---|---|---|---|
+| fast | 64 MiB | 3 | 1 | 299 ms | 310 ms | 321 ms | |
+| fast | 64 MiB | 3 | 4 | 160 ms | 162 ms | 165 ms | |
+| balanced | 256 MiB | 3 | 1 | 1291 ms | **1297 ms** | 1340 ms | ✘ > 1.0 s |
+| balanced | 256 MiB | 3 | 4 | 434 ms | **440 ms** | 464 ms | ✔ |
+| paranoid | 512 MiB | 3 | 1 | 2655 ms | 2715 ms | 2799 ms | |
+| paranoid | 512 MiB | 3 | 4 | 978 ms | **1076 ms** | 1094 ms | |
+
+An earlier run at p=1 measured 323 / 1340 / 2702 ms; medians agree within 4%.
+
+## Decision: 4 lanes, keep the pure-Swift library
+
+The plan fixed `t=3, p=1` and said to switch to `tmthecoder/Argon2Swift` if 256 MiB took longer
+than 1 s. At p=1 the gate fails (1.30 s), but the fallback would fail too: that package wraps the
+reference C implementation, which has no SIMD path on arm64 and is *slower* than this library
+(upstream benchmark on an M2 Max: reference C p=1 ≈ 0.65 s versus SwiftArgon2 p=1 0.463 s at
+64 MiB). Adding a C FFI dependency to get a slower KDF is the wrong trade.
+
+Instead the three profiles use `p=4`, the lane count RFC 9106 §8.4 itself recommends. Balanced
+unlocks in **0.44 s** (gate 1.0 s, plan DoD "cold vault-open ≤ 1.5 s"), Paranoid in 1.08 s, Fast in
+0.16 s. Memory cost is unchanged at 64/256/512 MiB. `KDFParameters` stores `parallelism` in every
+vault header, so a vault always says what it was wrapped with; changing a default later affects new
+vaults only.
+
+Cost of the choice: on a 2-core machine the four lanes interleave on two cores and p=4 brings no
+speed-up (it is then as slow as p=1, ≈1.3 s at Balanced on this chip's class). Unlock also uses four
+cores for under half a second. Both are acceptable for an interactive unlock.
+
+## Lessons for the product
+
+1. Keep `argon2-swift`; do not add `tmthecoder/Argon2Swift`. Re-measure with `sshail kdf` on any new
+   machine class before changing a profile.
+2. `KDFParameters` lives in the header, never as an enum name: the decoder must open a file written
+   with any past or future cost.
+3. `String(format:)` with `%s` and a Swift `String` is a C-string read of garbage (SIGSEGV in
+   `_platform_strlen`); interpolate text and keep `String(format:)` for numbers only.

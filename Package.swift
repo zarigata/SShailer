@@ -93,7 +93,7 @@ let package = Package(
             .product(name: "SwiftTerm", package: "SwiftTerm"),
         ]),
         .executableTarget(name: "SShailer", dependencies: ["SSHCore", "VaultCore", "TerminalKit"]),
-        .executableTarget(name: "sshail", dependencies: ["SSHCore"]),
+        .executableTarget(name: "sshail", dependencies: ["SSHCore", "VaultCore"]),
 
         // MARK: Tests
         .testTarget(name: "SSHCoreTests", dependencies: ["SSHCore"], swiftSettings: testingSwiftSettings, linkerSettings: testingLinkerSettings),

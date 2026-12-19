@@ -1,7 +1,9 @@
 import Foundation
 import SSHCore
+import VaultCore
 
-// sshail — thin CLI over SSHCore. Today: `sshail smoke` runs the Phase 0 end-to-end check.
+// sshail — thin CLI over SSHCore and VaultCore. Today: `sshail smoke` runs the Phase 0 end-to-end
+// check and `sshail kdf` times the vault KDF (plan A5).
 // Later: `sshail user@host` for quick terminal sessions from the app's engine.
 
 struct FingerprintVerifier: HostKeyVerifier {
@@ -228,10 +230,52 @@ func smoke() async {
     exit(failures == 0 ? 0 : 2)
 }
 
+/// Plan A5: Argon2id at the three vault profiles, five runs each, release build only.
+func kdf() async {
+    setvbuf(stdout, nil, _IONBF, 0)
+    #if DEBUG
+    print("WARNING: debug build — SwiftArgon2 is 20-100x slower without -O; use `swift build -c release --product sshail`")
+    #endif
+    let vector = await VaultKDF.rfc9106VectorMatches()
+    print("\(vector ? "✔" : "✘") RFC 9106 Argon2id test vector")
+    let salt = Data(repeating: 0x42, count: VaultKDF.saltLength)
+    let password = Data("correct horse battery staple".utf8)
+    let clock = ContinuousClock()
+    func time(_ label: String, _ params: KDFParameters) async -> Double {
+        var samples: [Double] = []
+        for _ in 0..<5 {
+            let start = clock.now
+            _ = try! await VaultKDF.derive(password: password, salt: salt, parameters: params)
+            let elapsed = start.duration(to: clock.now)
+            samples.append(Double(elapsed.components.seconds) * 1000 + Double(elapsed.components.attoseconds) / 1e15)
+        }
+        let sorted = samples.sorted()
+        let median = sorted[sorted.count / 2]
+        print(String(format: "  \(label.padding(toLength: 22, withPad: " ", startingAt: 0)) \(params.memoryKiB / 1024) MiB t=\(params.iterations) p=\(params.parallelism)   min %5.0f ms   median %5.0f ms   max %5.0f ms",
+                     sorted[0], median, sorted[sorted.count - 1]))
+        return median
+    }
+    // Spec says p=1 (plan §6); p=4 is RFC 9106's own recommended lane count, so both are measured.
+    for (name, base) in [("fast", KDFParameters.fast), ("balanced", .balanced), ("paranoid", .paranoid)] {
+        for lanes: UInt32 in [1, 4] {
+            var params = base
+            params.parallelism = lanes
+            let median = await time("\(name) p=\(lanes)", params)
+            if params.memoryKiB == KDFParameters.balanced.memoryKiB {
+                print("\(median <= 1000 ? "✔" : "✘") 256 MiB t=3 p=\(lanes) median ≤ 1.0 s")
+            }
+        }
+    }
+    exit(vector ? 0 : 2)
+}
+
 let args = CommandLine.arguments
 if args.count > 1, args[1] == "smoke" {
     await smoke()
+} else if args.count > 1, args[1] == "kdf" {
+    await kdf()
 } else {
     print("usage: sshail smoke   (env: SPIKE_PORT SPIKE_USER SPIKE_KEY SPIKE_FINGERPRINT SPIKE_DIR [SSH_AUTH_SOCK])")
+    print("       sshail kdf     (Argon2id timing for the vault profiles; run the release build)")
     print("libssh2 \(LibSSH2.version), \(LibSSH2.openSSLVersion)")
 }
