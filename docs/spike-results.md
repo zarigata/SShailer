@@ -396,3 +396,54 @@ macOS 26.6, Apple M5.
    key; nothing else in the agent changes.
 3. Ad-hoc builds can exercise the enclave but never persist keys; CI without a Developer ID can only
    run the software-key path (`SPIKE_AGENT_SOFTWARE_KEY=1` equivalent in the test).
+
+# A6 spike results — AI streaming (19 Dec 2026)
+
+## Result
+
+**PASS 6/6.** `AIKit` streams chat completions from two protocols over one `URLSession.bytes`
+pipeline and stops the network request when the consumer cancels. Both were verified against the
+same local server: Ollama 0.40.24 serves its native `/api/chat` (NDJSON) and an OpenAI-compatible
+`/v1/chat/completions` (SSE) on `127.0.0.1:11434`. Model: `smollm2:135m` (270 MB).
+
+| Check | Measured (debug build, three runs) |
+|---|---|
+| `probe` | `0.40.24 at http://127.0.0.1:11434` ✔ |
+| `OllamaProvider.listModels` (`/api/tags`) | `smollm2:135m` ✔ |
+| `OpenAICompatibleProvider.listModels` (`/v1/models`) | `smollm2:135m` ✔ |
+| Ollama NDJSON: first token | warm **11–29 ms**, 5 text pieces; cold (model not loaded) **907 ms** ✔ |
+| OpenAI-compatible SSE: first token | warm **8–29 ms**, 1 text piece ✔ |
+| Cancel mid-stream | **0 pieces after cancel, 0 requests in the session immediately** ✔ |
+| Requests open while streaming (`URLSession.allTasks.count`) | 1 ✔ |
+
+Reproduce: `SPIKE_AI_BASE=http://127.0.0.1:11434 SPIKE_AI_MODEL=smollm2:135m .build/debug/SShailer --ai-test`
+(Ollama must be running: `open -a Ollama`). LM Studio is not installed on this Mac; it uses the
+same `OpenAICompatibleProvider` adapter and was not exercised.
+
+## Findings
+
+1. **Wire shapes** (captured with `curl -N`):
+   - `/api/chat`: one JSON object per line, `{"model","created_at","message":{"role","content"},
+     "done":false}`; the last line has `"done":true` and `"done_reason":"stop"`. No blank lines.
+   - `/v1/chat/completions`: `data: {"id","choices":[{"delta":{"role"|"content"},"finish_reason"}]}`,
+     a blank line between events, terminated by `data: [DONE]`. The first event carries only the
+     role and an empty content; the parser skips empty content.
+2. **Cancel semantics.** `AsyncThrowingStream.onTermination` cancels the task that owns the
+   `URLSession.AsyncBytes`; the URL request then ends at once (task count back to 0 within the same
+   poll, 0 pieces delivered after cancellation). No `Task` or socket is left behind.
+3. **`activeRequestCount` is observable for free** through `URLSession.allTasks.count`. Each
+   provider owns an ephemeral session, so the count is per provider and needs no extra bookkeeping.
+4. **First-token latency is dominated by model load, not the network path.** Cold 907 ms vs warm
+   8–29 ms on the smallest model. The Copilot panel should send a warm-up request (or keep-alive)
+   when it opens, and show "loading model…" until the first piece arrives.
+5. `URLSession.bytes(for:).lines` yields lines without the newline for both NDJSON and SSE, so one
+   line-based pipeline serves both protocols; only the per-line parser differs.
+
+## Lessons for the product
+
+1. Keep `StreamParser` pure (line in, piece out): it is unit-tested without a server, and the
+   redaction pass (§7) can be another pure stage on the same text pieces.
+2. Default the Ollama adapter to `http://127.0.0.1:11434` and the OpenAI-compatible adapter to
+   `http://127.0.0.1:1234/v1`; discovery probes both plus 8080/8000 on launch.
+3. The provider request timeout is 120 s; a local model that is swapping needs longer than a
+   stalled network, so surface "no token yet" in the UI rather than retrying silently.

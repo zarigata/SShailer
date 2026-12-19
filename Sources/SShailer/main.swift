@@ -1,5 +1,6 @@
 import AppKit
 import AgentKit
+import AIKit
 import SSHCore
 import SwiftTerm
 import TerminalKit
@@ -9,6 +10,7 @@ import VaultCore
 //   SShailer                        interactive SSH shell (SPIKE_PORT SPIKE_USER SPIKE_KEY SPIKE_FINGERPRINT)
 //   SShailer --self-test            A1: types a command, checks echo + PTY size, resize, render, settled phys_footprint
 //   SShailer --agent-test           A4: Secure Enclave key served by the in-process agent; signing needs Touch ID
+//   SShailer --ai-test              A6: Ollama NDJSON + OpenAI-compatible SSE streaming, first token latency, cancel
 //   SShailer --eject-test           A7: locks when the vault's volume is detached (SPIKE_DMG = disk image path)
 //   SShailer --launch-check         A8: window paints from inside an .app bundle, then exits (scripts/build-app.sh)
 
@@ -130,6 +132,7 @@ final class SpikeAppDelegate: NSObject, NSApplicationDelegate {
         switch CommandLine.arguments.dropFirst().first {
         case "--self-test": Task { await self.connect(selfTest: true) }
         case "--agent-test": Task { await self.runAgentTest() }
+        case "--ai-test": Task { await self.runAITest() }
         case "--eject-test": Task { await self.runEjectTest() }
         case "--launch-check": Task { await self.runLaunchCheck() }
         default: Task { await self.connect(selfTest: false) }
@@ -356,6 +359,110 @@ final class SpikeAppDelegate: NSObject, NSApplicationDelegate {
             checks.check("libssh2 agent auth", false, "\(error)")
         }
         done()
+    }
+
+    // MARK: - A6 AI streaming (first token latency, cancel leaves no request running)
+
+    private struct StreamResult {
+        var firstTokenMS: Int?
+        var pieces = 0
+        var text = ""
+        var totalMS = 0
+        /// Requests open right after the first piece: proves `activeRequestCount` really sees live streams.
+        var openWhileStreaming = 0
+        var error: String?
+
+        var summary: String {
+            if let error { return "error: \(error)" }
+            return "first token \(firstTokenMS ?? 0) ms, \(pieces) pieces, \(text.count) chars in \(totalMS) ms, \(openWhileStreaming) request open while streaming, \"\(text.prefix(60))\""
+        }
+    }
+
+    /// Consumes one stream to its end and times it.
+    private func streamed(_ provider: AIProvider, _ request: ChatRequest, model: String) async -> StreamResult {
+        let started = Date()
+        var result = StreamResult()
+        do {
+            for try await piece in provider.stream(request, model: model) {
+                if result.pieces == 0 {
+                    result.firstTokenMS = Int(Date().timeIntervalSince(started) * 1000)
+                    result.openWhileStreaming = await provider.activeRequestCount
+                }
+                result.pieces += 1
+                result.text += piece
+            }
+        } catch {
+            result.error = "\(error)"
+        }
+        result.totalMS = Int(Date().timeIntervalSince(started) * 1000)
+        print("  \(provider.name): \(result.summary)")
+        return result
+    }
+
+    private func runAITest() async {
+        var checks = Checks()
+        let env = ProcessInfo.processInfo.environment
+        let base = env["SPIKE_AI_BASE"] ?? "http://127.0.0.1:11434"
+        let model = env["SPIKE_AI_MODEL"] ?? "smollm2:135m"
+        // One Ollama server speaks both protocols: native NDJSON on /api/chat and OpenAI-compatible SSE on /v1.
+        let providers: [any AIProvider] = [OllamaProvider(baseURL: base), OpenAICompatibleProvider(baseURL: base + "/v1")]
+
+        let status = await providers[0].probe()
+        checks.check("probe", status.isRunning, "\(status.version ?? "no version") at \(base)")
+        guard status.isRunning else { finish("A6 AI-TEST", checks) }
+
+        for provider in providers {
+            do {
+                let models = try await provider.listModels()
+                checks.check("\(provider.name) lists models", models.contains { $0.name == model }, models.map(\.name).joined(separator: ", "))
+            } catch {
+                checks.check("\(provider.name) lists models", false, "\(error)")
+            }
+        }
+
+        let request = ChatRequest(messages: [.user("Say hi in three words.")])
+        for provider in providers {
+            let result = await streamed(provider, request, model: model)
+            let ok = result.error == nil && !result.text.isEmpty && (result.firstTokenMS ?? .max) <= 10_000
+            checks.check("\(provider.name) streams, first token ≤ 10 s", ok, result.summary)
+        }
+
+        // Cancel mid-stream: the consumer cancels itself after two pieces. Nothing may arrive after that,
+        // and the HTTP request must be gone from the session within 1 s.
+        let openai = providers[1]
+        let consumer = Task.detached { () -> (StreamResult, Int, Date?) in
+            var result = StreamResult()
+            var late = 0
+            var cancelAt: Date?
+            let started = Date()
+            do {
+                for try await piece in openai.stream(ChatRequest(messages: [.user("Count from 1 to 60, one number per line.")]), model: model) {
+                    if result.pieces == 2 { late += 1; continue }
+                    if result.pieces == 0 { result.firstTokenMS = Int(Date().timeIntervalSince(started) * 1000) }
+                    result.pieces += 1
+                    result.text += piece
+                    if result.pieces == 2 {
+                        withUnsafeCurrentTask { $0?.cancel() }
+                        cancelAt = Date()
+                    }
+                }
+            } catch is CancellationError {
+            } catch {
+                result.error = "\(error)"
+            }
+            return (result, late, cancelAt)
+        }
+        let (partial, late, cancelAt) = await consumer.value
+        var active = await openai.activeRequestCount
+        let deadline = Date().addingTimeInterval(1.0)
+        while active > 0 && Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(20))
+            active = await openai.activeRequestCount
+        }
+        let goneMS = cancelAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? -1
+        checks.check("cancel mid-stream leaves no request running", late == 0 && active == 0 && partial.error == nil,
+                     "got \(late) pieces after cancel, \(active) requests in the session \(goneMS) ms later; kept \"\(partial.text.prefix(40))\"")
+        finish("A6 AI-TEST", checks)
     }
 
     // MARK: - A7 eject-lock (lock fires within 1 s of detach)

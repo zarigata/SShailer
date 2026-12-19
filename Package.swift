@@ -94,12 +94,15 @@ let package = Package(
         ]),
         // In-process ssh-agent over a Unix socket, with Touch ID-gated Secure Enclave keys.
         .target(name: "AgentKit"),
-        .executableTarget(name: "SShailer", dependencies: ["SSHCore", "VaultCore", "TerminalKit", "AgentKit"]),
+        // AI Copilot backends: Ollama (native NDJSON) and any OpenAI-compatible endpoint (SSE).
+        .target(name: "AIKit"),
+        .executableTarget(name: "SShailer", dependencies: ["SSHCore", "VaultCore", "TerminalKit", "AgentKit", "AIKit"]),
         .executableTarget(name: "sshail", dependencies: ["SSHCore", "VaultCore"]),
 
         // MARK: Tests
         .testTarget(name: "SSHCoreTests", dependencies: ["SSHCore"], swiftSettings: testingSwiftSettings, linkerSettings: testingLinkerSettings),
         .testTarget(name: "AgentKitTests", dependencies: ["AgentKit"], swiftSettings: testingSwiftSettings, linkerSettings: testingLinkerSettings),
         .testTarget(name: "VaultCoreTests", dependencies: ["VaultCore"], swiftSettings: testingSwiftSettings, linkerSettings: testingLinkerSettings),
+        .testTarget(name: "AIKitTests", dependencies: ["AIKit"], swiftSettings: testingSwiftSettings, linkerSettings: testingLinkerSettings),
     ]
 )
