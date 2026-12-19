@@ -47,6 +47,13 @@ public struct HostProfile: Codable, Identifiable, Hashable, Sendable {
     public var notes: String
     public var updatedAt: Date
     public var deletedAt: Date?
+    /// Port forwards; nil in files written before forwards existed.
+    private var storedForwards: [ForwardRule]?
+
+    public var forwards: [ForwardRule] {
+        get { storedForwards ?? [] }
+        set { storedForwards = newValue }
+    }
 
     public init(id: UUID = UUID(),
                 name: String = "",
@@ -57,6 +64,7 @@ public struct HostProfile: Codable, Identifiable, Hashable, Sendable {
                 group: String = "",
                 tags: [String] = [],
                 notes: String = "",
+                forwards: [ForwardRule] = [],
                 updatedAt: Date = .now,
                 deletedAt: Date? = nil) {
         self.id = id
@@ -68,8 +76,14 @@ public struct HostProfile: Codable, Identifiable, Hashable, Sendable {
         self.group = group
         self.tags = tags
         self.notes = notes
+        self.storedForwards = forwards
         self.updatedAt = updatedAt
         self.deletedAt = deletedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, hostname, port, username, auth, group, tags, notes, updatedAt, deletedAt
+        case storedForwards = "forwards"
     }
 
     /// Name, or `user@host` when the name is empty.

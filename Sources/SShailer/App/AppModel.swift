@@ -16,6 +16,7 @@ final class AppModel {
     let prompts = PromptCenter()
     let pool = ConnectionPool()
     let knownHosts: KnownHostsStore
+    let forwards: ForwardManager
     private(set) var tabs: [SessionTab] = []
     var selectedTabID: UUID?
 
@@ -31,7 +32,14 @@ final class AppModel {
             ? settings.value.knownHostsPath
             : AppData.directory.appendingPathComponent("known_hosts").path
         knownHosts = KnownHostsStore(path: (knownHostsPath as NSString).expandingTildeInPath)
+        forwards = ForwardManager(pool: pool, prompts: prompts, knownHosts: knownHosts)
         restoreTabs()
+    }
+
+    /// Brings the port forward listeners in line with the saved hosts.
+    func refreshForwards() {
+        guard testMode == nil else { return }
+        forwards.apply(hosts: hosts.hosts)
     }
 
     var selectedTab: SessionTab? { tabs.first { $0.id == selectedTabID } }
@@ -91,6 +99,7 @@ final class AppModel {
         let tab = SessionTab(host: profile, pool: pool, prompts: prompts, knownHosts: knownHosts,
                              font: font, scrollbackLines: s.scrollbackLines, secrets: secrets)
         TerminalTheme.named(s.theme).apply(to: tab.terminal)
+        tab.onConnected = { [weak self] in self?.refreshForwards() }
         tabs.append(tab)
         selectedTabID = tab.id
         persistOpenTabs()

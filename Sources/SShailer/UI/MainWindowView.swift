@@ -11,6 +11,7 @@ struct MainWindowView: View {
     @State private var editingHost: HostProfile?
     @State private var showingKeys = false
     @State private var showingVaults = false
+    @State private var showingForwards = false
     @State private var deletingHost: HostProfile?
     @State private var search = ""
     @State private var quickConnect = ""
@@ -29,6 +30,7 @@ struct MainWindowView: View {
         }
         .sheet(isPresented: $showingKeys) { KeysView() }
         .sheet(isPresented: $showingVaults) { VaultsView() }
+        .sheet(isPresented: $showingForwards) { ForwardsView() }
         .onReceive(NotificationCenter.default.publisher(for: .sshailerLockVault)) { _ in model.vaults.lock() }
         .sheet(item: model.prompts.presentation) { prompt in
             PromptSheet(prompt: prompt)
@@ -40,6 +42,7 @@ struct MainWindowView: View {
                 if let host = deletingHost {
                     HostSecrets.forgetAll(host: host)
                     model.hosts.delete(id: host.id)
+                    model.refreshForwards()
                 }
                 deletingHost = nil
             }
@@ -49,7 +52,10 @@ struct MainWindowView: View {
         .onReceive(NotificationCenter.default.publisher(for: .sshailerFocusQuickConnect)) { _ in
             quickConnectFocused = true
         }
-        .task { model.windowReady() }
+        .task {
+            model.windowReady()
+            model.refreshForwards()
+        }
     }
 
     // MARK: - Sidebar
@@ -122,6 +128,8 @@ struct MainWindowView: View {
                 Button { showingKeys = true } label: { Image(systemName: "key") }
                 Button { showingVaults = true } label: { Image(systemName: "lock") }
                     .help("Vaults")
+                Button { showingForwards = true } label: { Image(systemName: "arrow.triangle.branch") }
+                    .help("Port forwards")
                     .help("Keys")
                 Button {
                     if let host = selectedHostID.flatMap({ model.hosts.host(with: $0) }) { model.connect(to: host) }

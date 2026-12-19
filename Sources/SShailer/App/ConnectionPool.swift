@@ -19,6 +19,12 @@ actor ConnectionPool {
     private var entries: [Key: Entry] = [:]
     /// Connects in flight, so two tabs opened at once share one handshake.
     private var connecting: [Key: Task<SSHConnection, Error>] = [:]
+    /// Told when a connection died (port forwards reconnect on that).
+    private var onInvalidate: (@Sendable (Key) -> Void)?
+
+    func observeInvalidation(_ handler: @escaping @Sendable (Key) -> Void) {
+        onInvalidate = handler
+    }
 
     /// Returns a leased connection. Call `release` once per successful call.
     func acquire(key: Key, auth: [AuthMethod], verifier: HostKeyVerifier, options: SSHOptions) async throws -> SSHConnection {
@@ -59,6 +65,7 @@ actor ConnectionPool {
     func invalidate(_ key: Key) {
         guard let entry = entries.removeValue(forKey: key) else { return }
         Task { await entry.connection.close() }
+        onInvalidate?(key)
     }
 
     func closeAll() {

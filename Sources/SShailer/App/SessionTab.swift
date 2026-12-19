@@ -24,6 +24,8 @@ final class SessionTab: Identifiable {
     let session = SSHTerminalSession()
     private(set) var phase = Phase.idle
     private(set) var title: String
+    /// Told once the connection is up (port forwards of this host may be waiting on its prompts).
+    var onConnected: (() -> Void)?
 
     private let pool: ConnectionPool
     private let prompts: PromptCenter
@@ -113,6 +115,7 @@ final class SessionTab: Identifiable {
                 let shell = try await connection.openShell(cols: dims.cols, rows: dims.rows)
                 session.attach(shell, to: terminal)
                 phase = .connected
+                onConnected?()
                 return
             } catch is CancellationError {
                 phase = .idle

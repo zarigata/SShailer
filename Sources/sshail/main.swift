@@ -2,6 +2,7 @@ import Core
 import Foundation
 import KeychainCore
 import KeyOps
+import Network
 import SSHCore
 import VaultCore
 
@@ -526,6 +527,140 @@ func vault() async {
     exit(ok ? 0 : 1)
 }
 
+/// Phase 6a: local and SOCKS5 listeners tunnel through one connection's `direct-tcpip` channels.
+/// The tunnels point back at the spike sshd, so its banner comes back through them.
+func forwards() async {
+    setvbuf(stdout, nil, _IONBF, 0)
+    var ok = true
+    func check(_ name: String, _ passed: Bool, _ detail: String = "") {
+        print("\(passed ? "✔" : "✘") \(name)\(detail.isEmpty ? "" : " — \(detail)")")
+        if !passed { ok = false }
+    }
+    let env = ProcessInfo.processInfo.environment
+    let port = Int(env["SPIKE_PORT"] ?? "2222")!
+    let user = env["SPIKE_USER"] ?? NSUserName()
+    let keyData = try! Data(contentsOf: URL(fileURLWithPath: env["SPIKE_KEY"]!))
+    let conn: SSHConnection
+    do {
+        conn = try await SSHConnection.connect(host: "127.0.0.1", port: port, username: user,
+                                               auth: [.publicKey(.init(privateKey: keyData))],
+                                               verifier: FingerprintVerifier(expected: env["SPIKE_FINGERPRINT"]!))
+    } catch {
+        print("✘ connect — \(error)")
+        exit(1)
+    }
+
+    let local = PortForwardListener(port: 0, target: .fixed(host: "127.0.0.1", port: port))
+    do {
+        try await local.start(on: conn)
+        let first = await banner(through: local.actualPort)
+        let second = await banner(through: local.actualPort)
+        check("local forward carries two tunnels", first?.hasPrefix("SSH-2.0-") == true && second?.hasPrefix("SSH-2.0-") == true,
+              "port \(local.actualPort), \(first ?? "nothing")")
+    } catch { check("local forward carries two tunnels", false, "\(error)") }
+
+    let clash = PortForwardListener(port: local.actualPort, target: .socks5)
+    do {
+        try await clash.start(on: conn)
+        clash.stop()
+        check("a busy port is refused", false, "started anyway")
+    } catch { check("a busy port is refused", true, "\(error)") }
+
+    let dynamic = PortForwardListener(port: 0, target: .socks5)
+    do {
+        try await dynamic.start(on: conn)
+        let viaSocks = await banner(through: dynamic.actualPort, socksTo: port)
+        check("SOCKS5 forward connects", viaSocks?.hasPrefix("SSH-2.0-") == true, "port \(dynamic.actualPort), \(viaSocks ?? "nothing")")
+        let socks4 = await greetingReply(through: dynamic.actualPort, greeting: Data([4, 1, 0]))
+        check("a SOCKS4 greeting is refused", socks4 == Data([5, 0xFF]), socks4.map { "\($0)" } ?? "nothing")
+    } catch { check("SOCKS5 forward connects", false, "\(error)") }
+
+    let freedPort = dynamic.actualPort
+    dynamic.stop()
+    let again = PortForwardListener(port: freedPort, target: .socks5)
+    do {
+        try await again.start(on: conn)
+        again.stop()
+        check("stop releases the port", true)
+    } catch { check("stop releases the port", false, "\(error)") }
+
+    local.stop()
+    await conn.close()
+    print(ok ? "FORWARDS SELF-TEST PASSED" : "FORWARDS SELF-TEST FAILED")
+    exit(ok ? 0 : 1)
+}
+
+/// Connects to a local tunnel port (through a SOCKS5 CONNECT when `socksTo` is set) and returns the
+/// first line the destination sends; nil when nothing comes back.
+func banner(through tunnelPort: Int, socksTo targetPort: Int? = nil) async -> String? {
+    let tcp = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: UInt16(clamping: tunnelPort))!, using: .tcp)
+    tcp.start(queue: DispatchQueue(label: "sshail.forwards.client"))
+    defer { tcp.cancel() }
+    func send(_ data: Data) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            tcp.send(content: data, contentContext: .defaultStream, isComplete: false,
+                      completion: .contentProcessed { error in
+                if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+            })
+        }
+    }
+    func receive(_ count: Int) async throws -> Data {
+        var data = Data()
+        while data.count < count {
+            let chunk = try await receiveChunk(tcp, minimum: count - data.count, maximum: count - data.count)
+            if chunk.isEmpty { throw SSHError.channelClosed }
+            data.append(chunk)
+        }
+        return data
+    }
+    do {
+        if let targetPort {
+            try await send(Data([5, 1, 0]))
+            let reply = try await receive(2)
+            guard reply == Data([5, 0]) else { return nil }
+            try await send(Data([5, 1, 0, 1, 127, 0, 0, 1, UInt8(targetPort >> 8), UInt8(targetPort & 0xFF)]))
+            let connected = try await receive(10)
+            guard connected[0] == 5, connected[1] == 0 else { return nil }
+        }
+        var line = Data()
+        while line.count < 256, !line.contains(0x0A) {
+            let chunk = try await receiveChunk(tcp, minimum: 1, maximum: 256)
+            if chunk.isEmpty { break }
+            line.append(chunk)
+        }
+        return String(decoding: line.prefix { $0 != 0x0A }, as: UTF8.self)
+    } catch {
+        return nil
+    }
+}
+
+/// Sends `greeting` to a tunnel port and returns the two bytes it answers (nil when it just closes).
+func greetingReply(through tunnelPort: Int, greeting: Data) async -> Data? {
+    let tcp = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: UInt16(clamping: tunnelPort))!, using: .tcp)
+    tcp.start(queue: DispatchQueue(label: "sshail.forwards.client"))
+    defer { tcp.cancel() }
+    do {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            tcp.send(content: greeting, contentContext: .defaultStream, isComplete: false,
+                      completion: .contentProcessed { error in
+                if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+            })
+        }
+        return try await receiveChunk(tcp, minimum: 2, maximum: 2)
+    } catch {
+        return nil
+    }
+}
+
+/// One `receive` call as a continuation (the SDK has no async variant).
+func receiveChunk(_ tcp: NWConnection, minimum: Int, maximum: Int) async throws -> Data {
+    try await withCheckedThrowingContinuation { continuation in
+        tcp.receive(minimumIncompleteLength: minimum, maximumLength: maximum) { content, _, _, error in
+            if let error { continuation.resume(throwing: error) } else { continuation.resume(returning: content ?? Data()) }
+        }
+    }
+}
+
 let args = CommandLine.arguments
 if args.count > 1, args[1] == "smoke" {
     await smoke()
@@ -537,11 +672,14 @@ if args.count > 1, args[1] == "smoke" {
     await keys()
 } else if args.count > 1, args[1] == "vault" {
     await vault()
+} else if args.count > 1, args[1] == "forwards" {
+    await forwards()
 } else {
     print("usage: sshail smoke   (env: SPIKE_PORT SPIKE_USER SPIKE_KEY SPIKE_FINGERPRINT SPIKE_DIR [SSH_AUTH_SOCK])")
     print("       sshail kdf     (Argon2id timing for the vault profiles; run the release build)")
     print("       sshail keychain (Keychain round trip; run the release build)")
     print("       sshail keys     (generate + inspect + PuTTY import; env: SPIKE_PPK_DIR [SPIKE_PORT SPIKE_USER SPIKE_FINGERPRINT SPIKE_AUTHORIZED_KEYS])")
     print("       sshail vault    (vault format self-test; env: SPIKE_VAULT_DIR)")
+    print("       sshail forwards (local + SOCKS5 listeners over direct-tcpip; env: SPIKE_PORT SPIKE_USER SPIKE_KEY SPIKE_FINGERPRINT)")
     print("libssh2 \(LibSSH2.version), \(LibSSH2.openSSLVersion)")
 }

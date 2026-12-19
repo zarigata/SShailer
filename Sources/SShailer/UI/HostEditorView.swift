@@ -68,6 +68,33 @@ struct HostEditorView: View {
                         .frame(minHeight: 60)
                         .accessibilityLabel("Notes")
                 }
+
+                Section("Port forwards") {
+                    ForEach($host.forwards) { $rule in
+                        HStack {
+                            Picker("Kind", selection: $rule.kind) {
+                                ForEach(ForwardRule.Kind.allCases, id: \.self) { Text($0.label).tag($0) }
+                            }
+                            .labelsHidden()
+                            .frame(width: 100)
+                            TextField("Port", value: $rule.localPort, format: .number.grouping(.never), prompt: Text("free"))
+                                .frame(width: 60)
+                            .help("Local port; 0 picks a free one")
+                            if rule.kind == .local {
+                                Text("→")
+                                TextField("Host", text: $rule.targetHost, prompt: Text("host as the server sees it"))
+                                TextField("Port", value: $rule.targetPort, format: .number.grouping(.never))
+                                    .frame(width: 60)
+                            }
+                            Toggle("On", isOn: $rule.enabled)
+                            Button(role: .destructive) { host.forwards.removeAll { $0.id == rule.id } } label: { Image(systemName: "minus") }
+                                .buttonStyle(.borderless)
+                        }
+                    }
+                    Button("Add forward") {
+                        host.forwards.append(ForwardRule(localPort: (host.forwards.map(\.localPort).max() ?? 8079) + 1, targetHost: "localhost"))
+                    }
+                }
             }
             .formStyle(.grouped)
             .toolbar {
@@ -77,6 +104,7 @@ struct HostEditorView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
                         model.hosts.upsert(host)
+                        model.refreshForwards()
                         dismiss()
                     }
                     .disabled(host.hostname.trimmingCharacters(in: .whitespaces).isEmpty)
