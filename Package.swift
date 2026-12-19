@@ -101,11 +101,18 @@ let package = Package(
         .target(name: "AgentKit"),
         // AI Copilot backends: Ollama (native NDJSON) and any OpenAI-compatible endpoint (SSE).
         .target(name: "AIKit"),
-        .executableTarget(name: "SShailer", dependencies: ["Core", "SSHCore", "KeychainCore", "VaultCore", "TerminalKit", "AgentKit", "AIKit"]),
-        .executableTarget(name: "sshail", dependencies: ["Core", "SSHCore", "KeychainCore", "VaultCore"]),
+        // Key inspection, generation and PuTTY .ppk import on top of libcrypto.
+        .target(name: "KeyOps", dependencies: [
+            "Core",
+            .product(name: "OpenSSL", package: "openssl-spm"),
+            .product(name: "SwiftArgon2", package: "argon2-swift"),
+        ]),
+        .executableTarget(name: "SShailer", dependencies: ["Core", "SSHCore", "KeychainCore", "KeyOps", "VaultCore", "TerminalKit", "AgentKit", "AIKit"]),
+        .executableTarget(name: "sshail", dependencies: ["Core", "SSHCore", "KeychainCore", "KeyOps", "VaultCore"]),
 
         // MARK: Tests
         .testTarget(name: "CoreTests", dependencies: ["Core"], swiftSettings: testingSwiftSettings, linkerSettings: testingLinkerSettings),
+        .testTarget(name: "KeyOpsTests", dependencies: ["KeyOps"], swiftSettings: testingSwiftSettings, linkerSettings: testingLinkerSettings),
         .testTarget(name: "SSHCoreTests", dependencies: ["SSHCore"], swiftSettings: testingSwiftSettings, linkerSettings: testingLinkerSettings),
         .testTarget(name: "AgentKitTests", dependencies: ["AgentKit"], swiftSettings: testingSwiftSettings, linkerSettings: testingLinkerSettings),
         .testTarget(name: "KeychainCoreTests", dependencies: ["KeychainCore"], swiftSettings: testingSwiftSettings, linkerSettings: testingLinkerSettings),

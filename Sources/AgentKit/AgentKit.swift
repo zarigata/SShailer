@@ -1,3 +1,4 @@
+import Core
 import CryptoKit
 import Foundation
 import Network
@@ -7,58 +8,6 @@ import Security
 // In-process ssh-agent (draft-miller-ssh-agent): serves identities whose private halves never leave
 // the Secure Enclave or memory. Every private-key operation goes through the identity's own gate
 // (Touch ID for the Secure Enclave), so a client that can reach the socket still cannot sign silently.
-
-// MARK: - SSH wire encoding (RFC 4251 §5)
-
-extension Data {
-    /// Appends an RFC 4251 string: uint32 length followed by the bytes.
-    mutating func appendSSHString(_ bytes: Data) {
-        Swift.withUnsafeBytes(of: UInt32(bytes.count).bigEndian) { append(contentsOf: $0) }
-        append(bytes)
-    }
-
-    mutating func appendSSHString(_ text: String) { appendSSHString(Data(text.utf8)) }
-
-    /// Appends an RFC 4251 mpint: unsigned big-endian, no leading zeros, 0x00 in front when the high bit is set.
-    mutating func appendSSHMPInt(_ integer: Data) {
-        var bytes = Data(integer.drop { $0 == 0 })
-        if let first = bytes.first, first & 0x80 != 0 { bytes.insert(0x00, at: 0) }
-        appendSSHString(bytes)
-    }
-
-    /// First string of a public key blob: the algorithm name, e.g. "ecdsa-sha2-nistp256".
-    public var sshAlgorithmName: String? {
-        var reader = SSHWireReader(self)
-        return (try? reader.string()).flatMap { String(data: $0, encoding: .utf8) }
-    }
-}
-
-/// Field-by-field reader for SSH wire messages; every read throws instead of running past the end.
-struct SSHWireReader {
-    private let bytes: [UInt8]
-    private var offset = 0
-
-    init(_ data: Data) { bytes = Array(data) }
-
-    mutating func byte() throws -> UInt8 {
-        guard offset < bytes.count else { throw AgentError.protocolError("truncated message") }
-        defer { offset += 1 }
-        return bytes[offset]
-    }
-
-    mutating func uint32() throws -> UInt32 {
-        guard offset + 4 <= bytes.count else { throw AgentError.protocolError("truncated message") }
-        defer { offset += 4 }
-        return UInt32(bytes[offset]) << 24 | UInt32(bytes[offset + 1]) << 16 | UInt32(bytes[offset + 2]) << 8 | UInt32(bytes[offset + 3])
-    }
-
-    mutating func string() throws -> Data {
-        let length = Int(try uint32())
-        guard offset + length <= bytes.count else { throw AgentError.protocolError("string runs past the end") }
-        defer { offset += length }
-        return Data(bytes[offset..<offset + length])
-    }
-}
 
 public enum AgentError: Error, CustomStringConvertible {
     case protocolError(String)

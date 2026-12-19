@@ -1,11 +1,12 @@
 import Core
 import Foundation
 import KeychainCore
+import KeyOps
 import SSHCore
 import VaultCore
 
-// sshail — thin CLI over SSHCore and VaultCore. Today: `sshail smoke` runs the Phase 0 end-to-end
-// check and `sshail kdf` times the vault KDF (plan A5).
+// sshail — thin CLI over SSHCore, KeyOps and VaultCore. Today: `sshail smoke` runs the Phase 0
+// end-to-end check, `sshail kdf` times the vault KDF (plan A5), `sshail keys` exercises KeyOps.
 // Later: `sshail user@host` for quick terminal sessions from the app's engine.
 
 struct FingerprintVerifier: HostKeyVerifier {
@@ -308,6 +309,76 @@ func keychain() {
     exit(ok ? 0 : 1)
 }
 
+
+/// Phase 3b: generate every key type, inspect PuTTY samples and convert them, then log in with a
+/// converted key. Samples come from `SPIKE_PPK_DIR` (default: the spike directory's `ppk/`).
+func keys() async {
+    setvbuf(stdout, nil, _IONBF, 0)
+    var ok = true
+    func check(_ name: String, _ passed: Bool, _ detail: String = "") {
+        print("\(passed ? "✔" : "✘") \(name)\(detail.isEmpty ? "" : " — \(detail)")")
+        if !passed { ok = false }
+    }
+    let env = ProcessInfo.processInfo.environment
+    let work = env["SPIKE_PPK_DIR"] ?? "/private/var/folders/r9/v9c6g1r94hn61fjnsf_q_3440000gn/T/opencode/sshailer-spike/ppk"
+
+    for kind in KeyGeneration.allCases {
+        let clock = ContinuousClock()
+        let start = clock.now
+        do {
+            let made = try SSHKey.generate(kind, comment: "sshail keys", passphrase: Secret("secret123"))
+            let ms = start.duration(to: clock.now) / .milliseconds(1)
+            let info = try SSHKey.inspect(made.privateKeyPEM, passphrase: Secret("secret123"))
+            check("generate \(kind.label)", made.publicKeyLine.hasPrefix(info.publicKeyLine) && info.isEncrypted, "\(info.summary), \(ms) ms")
+            let plain = try SSHKey.generate(kind, comment: "sshail keys", passphrase: nil)
+            let pem = String(decoding: plain.privateKeyPEM, as: UTF8.self)
+            let bare = try SSHKey.inspect(plain.privateKeyPEM)
+            check("generate \(kind.label) unencrypted", !bare.isEncrypted && bare.kind == info.kind,
+                  "\(bare.summary), \(pem.split(separator: "\n").first.map(String.init) ?? "")")
+        } catch { check("generate \(kind.label)", false, "\(error)") }
+    }
+
+    var converted: [(name: String, pem: Data, line: String, ppk: Data)] = []
+    if let names = try? FileManager.default.contentsOfDirectory(atPath: work) {
+        for name in names.filter({ $0.hasSuffix(".ppk") }).sorted() {
+            let data = try! Data(contentsOf: URL(fileURLWithPath: "\(work)/\(name)"))
+            let encrypted = name.contains("encrypted")
+            do {
+                let info = try SSHKey.inspect(data)
+                let pem = try await SSHKey.convertPPK(data, passphrase: Secret(encrypted ? "secret123" : ""))
+                let back = try SSHKey.inspect(pem, passphrase: Secret(encrypted ? "secret123" : ""))
+                check("ppk \(name)", back.fingerprint == info.fingerprint && back.isEncrypted == encrypted, "\(info.summary) comment=\(info.comment)")
+                converted.append((name, pem, info.publicKeyLine, data))
+            } catch { check("ppk \(name)", false, "\(error)") }
+        }
+        if let encrypted = converted.first(where: { $0.name.contains("encrypted") }) {
+            do {
+                _ = try await SSHKey.convertPPK(encrypted.ppk, passphrase: Secret("x"))
+                check("ppk \(encrypted.name) wrong passphrase rejected", false, "accepted")
+            } catch KeyOpsError.badPassphrase { check("ppk \(encrypted.name) wrong passphrase rejected", true) }
+            catch { check("ppk \(encrypted.name) wrong passphrase rejected", false, "\(error)") }
+        }
+    } else { print("• no PuTTY samples in \(work)") }
+
+    // Log in with a converted key: the public line goes into the spike's authorized_keys.
+    if let port = env["SPIKE_PORT"].flatMap(Int.init), let user = env["SPIKE_USER"], let authorized = env["SPIKE_AUTHORIZED_KEYS"],
+       let plain = converted.first(where: { !$0.name.contains("encrypted") }) {
+        let (name, pem, line) = (plain.name, plain.pem, plain.line)
+        let fingerprint = env["SPIKE_FINGERPRINT"]!
+        do {
+            let existing = (try? String(contentsOfFile: authorized, encoding: .utf8)) ?? ""
+            if !existing.contains(line) { try (existing + line + "\n").write(toFile: authorized, atomically: true, encoding: .utf8) }
+            let conn = try await SSHConnection.connect(host: "127.0.0.1", port: port, username: user,
+                                                       auth: [.publicKey(.init(privateKey: pem))], verifier: FingerprintVerifier(expected: fingerprint))
+            let (out, status) = try await conn.run("echo PPK_KEY_OK")
+            check("login with converted \(name)", status == 0 && String(decoding: out, as: UTF8.self).contains("PPK_KEY_OK"))
+            await conn.close()
+        } catch { check("login with converted \(name)", false, "\(error)") }
+    }
+    print(ok ? "KEYS SELF-TEST PASSED" : "KEYS SELF-TEST FAILED")
+    exit(ok ? 0 : 1)
+}
+
 let args = CommandLine.arguments
 if args.count > 1, args[1] == "smoke" {
     await smoke()
@@ -315,9 +386,12 @@ if args.count > 1, args[1] == "smoke" {
     await kdf()
 } else if args.count > 1, args[1] == "keychain" {
     keychain()
+} else if args.count > 1, args[1] == "keys" {
+    await keys()
 } else {
     print("usage: sshail smoke   (env: SPIKE_PORT SPIKE_USER SPIKE_KEY SPIKE_FINGERPRINT SPIKE_DIR [SSH_AUTH_SOCK])")
     print("       sshail kdf     (Argon2id timing for the vault profiles; run the release build)")
     print("       sshail keychain (Keychain round trip; run the release build)")
+    print("       sshail keys     (generate + inspect + PuTTY import; env: SPIKE_PPK_DIR [SPIKE_PORT SPIKE_USER SPIKE_FINGERPRINT SPIKE_AUTHORIZED_KEYS])")
     print("libssh2 \(LibSSH2.version), \(LibSSH2.openSSLVersion)")
 }
