@@ -113,11 +113,12 @@ SPIKE_PORT=2222 SPIKE_USER=$(id -un) SPIKE_KEY="$W/client_key" SPIKE_FINGERPRINT
   .build/release/SShailer --self-test
 ```
 
-`SPIKE_RSS_TRACE=1` prints RSS and footprint at each stage; `SPIKE_HOLD=<s>` waits before the memory check.
+`SPIKE_RSS_TRACE=1` prints RSS and footprint at each stage. The memory check samples footprint once a
+second until two samples differ by less than 1 MB (settles in 3 s); `SPIKE_HOLD=<s>` adds a fixed wait first.
 
 ## Result
 
-**4/5 checks pass. `ps -o rss=` ≤ 80 MB fails: 89–91 MB (release), 93 MB (debug).**
+**5/5 checks pass, `A1 SELF-TEST PASSED`, exit 0** (release ×2, debug ×1 after the gate revision).
 
 | # | Check | Result |
 |---|---|---|
@@ -125,11 +126,13 @@ SPIKE_PORT=2222 SPIKE_USER=$(id -un) SPIKE_KEY="$W/client_key" SPIKE_FINGERPRINT
 | 2 | typing works — `echo SPIKE_OK $((40+2)) size=$(stty size)` typed through the view's input path, Return through `keyDown` | ✔ `SPIKE_OK 42 size=40 125` on screen |
 | 3 | window renders — `cacheDisplay` offscreen bitmap has more than one colour | ✔ |
 | 4 | resize reaches the PTY — window 1000x640 → 700x420, then `stty size` | ✔ `125x40 → 87x26` |
-| 5 | `ps -o rss=` ≤ 80 MB | ✘ 89.2 / 89.7 / 90.8 MB across runs (107 MB under `leaks`) |
+| 5 | settled `phys_footprint` ≤ 80 MB (gate revised from `ps -o rss=`, see below) | ✔ 44.8 / 45.0 / 45.2 MB |
+
+`ps -o rss=` for the same process is 89–91 MB (release), 93 MB (debug); it is printed, not gated.
 
 Release binary: **9.2 MB** (SwiftTerm + AppKit + `SSHCore` + libssh2 + libcrypto, unstripped).
 
-## Why the RSS gate cannot be met on this OS
+## Why the gate moved from RSS to footprint
 
 RSS counts every resident page, including the pages of system frameworks (AppKit, CoreText, CoreUI,
 SiriTTS, BiomeLibrary, Vision, CoreML …) that AppKit maps into any GUI process. Measured with a
@@ -159,27 +162,33 @@ this. Any AppKit or SwiftUI app that paints a window of this size therefore sits
 before its own code runs. Removing the layer backing from `TerminalView` was tried and rejected:
 `IOSurface` did not change (it belongs to the window) and key input broke.
 
-So the plan's memory budgets in RSS (A1 "≤ 80 MB", §2 "idle ≤ 60 MB RSS") are below the OS floor on
-macOS 26 and no code change can reach them. The number that reflects what the app itself costs is
-`phys_footprint` (Activity Monitor's Memory column): **42–45 MB**, of which 20 MB is the OS window
-surface and 2.3 MB the SSH stack. A budget of "idle footprint ≤ 80 MB" would pass with 35 MB of
-headroom; the §2 idle target needs the same change. Gate revision pending the user's decision; the
-self-test keeps reporting both numbers.
+So the plan's memory budgets in RSS (A1 "≤ 80 MB", §2 "idle ≤ 60 MB RSS") were below the OS floor on
+macOS 26 and no code change could reach them. The number that reflects what the app itself costs is
+`phys_footprint` (Activity Monitor's Memory column): **45 MB settled**, of which 20 MB is the OS
+window surface and 2.3 MB the SSH stack. Decision (user, 19 Dec 2026): all memory gates use
+`phys_footprint` — A1 and the §2 idle budget are ≤ 80 MB (passes with 35 MB of headroom), the
+per-session budget stays ≤ 10 MB. A3's "RSS ≤ 40 MB during transfer" is untouched: it passed at
+28.8 MB and a CLI process has no GUI floor.
+
+The footprint must be read settled: right after first paint it reads 101 MB, because CoreText, the
+font registry and friends warm up on the first text draw and hand their pages back to the OS within
+a few seconds. Sampling once a second until two samples differ by less than 1 MB converges in 3 s.
 
 ## Memory-safety evidence
 
 - `leaks --atExit -- .build/release/SShailer --self-test`: 288 leaks for 18,816 bytes, every one a
   `ROOT CYCLE: <NSXPCConnection>` (AppKit's own XPC connections alive at `exit()`); none in
   `SSHCore`, `TerminalKit` or the spike. Phase 0's CLI process had 0 because it opens no window.
-- Debug build: same 4/5, RSS 93 MB (unoptimised SwiftTerm).
+- Debug build: same 5/5, RSS 93 MB (unoptimised SwiftTerm), footprint 45 MB.
 
 ## Lessons for the product
 
-1. Memory gates must use `phys_footprint` (`task_info(TASK_VM_INFO)` from inside the process, or
+1. Memory gates use `phys_footprint` (`task_info(TASK_VM_INFO)` from inside the process, or
    `footprint <pid>`), never `ps -o rss=`; `currentFootprintBytes()` in `main.swift` is the helper to
    move into the real app's budget check.
-2. Transient test work (polling `visibleRowsText`, the `cacheDisplay` bitmap) inflates footprint by
-   ~60–100 MB until the allocator returns pages; measure after the burst settles (`SPIKE_HOLD`).
+2. Read footprint only once settled: transient test work (polling `visibleRowsText`, the
+   `cacheDisplay` bitmap) and first-paint warmup inflate it by 60–100 MB until the allocator returns
+   pages. Sample per second until stable.
 3. The self-test's input goes in through `terminal.inputSender.send` (the path `keyDown` uses) and a
    synthesised Return key event delivered to `keyDown`; no synthesized NSEvents for the text itself.
 4. The first prompt must be on screen before typing (same typeahead rule as Phase 0).
