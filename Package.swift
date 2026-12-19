@@ -87,7 +87,12 @@ let package = Package(
         .target(name: "VaultCore", dependencies: [
             .product(name: "SwiftArgon2", package: "argon2-swift"),
         ]),
-        .executableTarget(name: "SShailer", dependencies: ["SSHCore", "VaultCore"]),
+        // Glue between SSHCore shell channels and SwiftTerm views (one session = one terminal tab).
+        .target(name: "TerminalKit", dependencies: [
+            "SSHCore",
+            .product(name: "SwiftTerm", package: "SwiftTerm"),
+        ]),
+        .executableTarget(name: "SShailer", dependencies: ["SSHCore", "VaultCore", "TerminalKit"]),
         .executableTarget(name: "sshail", dependencies: ["SSHCore"]),
 
         // MARK: Tests

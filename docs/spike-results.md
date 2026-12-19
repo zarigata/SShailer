@@ -91,3 +91,98 @@ These are engine-level lessons that apply to every later feature (key import, ag
 - Shell typeahead: the smoke test waits for the first output before typing because a login shell
   may discard input that arrives before its first prompt. A real terminal (SwiftTerm) waits for the
   prompt anyway, so no engine change is needed.
+
+---
+
+# A1 spike results — Terminal (plan Appendix A, A1)
+
+Date: 19 Dec 2026. Same machine and toolchain as above. SwiftTerm 1.99.6 (SPM, macOS target).
+
+What was built: `TerminalKit` (`SSHTerminalSession`, 81 lines) glues a SwiftTerm `TerminalView` to
+an `SSHChannel` shell from Phase 0; `Sources/SShailer/main.swift` (221 lines) is a minimal AppKit
+`NSApplication` window with a `--self-test` mode. The plan asked for a local `/bin/zsh -l`; the spike
+runs a live SSH shell through the real engine instead, which covers the local case and more.
+
+Reproduce (after `scripts/spike-ssh.sh` has provisioned the keys and config in `$W`):
+
+```
+W=/private/var/folders/r9/v9c6g1r94hn61fjnsf_q_3440000gn/T/opencode/sshailer-spike
+/usr/sbin/sshd -D -f "$W/sshd_config" -E "$W/sshd.log" &
+FP=$(ssh-keygen -lf "$W/host_key.pub" | awk '{print $2}')
+SPIKE_PORT=2222 SPIKE_USER=$(id -un) SPIKE_KEY="$W/client_key" SPIKE_FINGERPRINT="$FP" \
+  .build/release/SShailer --self-test
+```
+
+`SPIKE_RSS_TRACE=1` prints RSS and footprint at each stage; `SPIKE_HOLD=<s>` waits before the memory check.
+
+## Result
+
+**4/5 checks pass. `ps -o rss=` ≤ 80 MB fails: 89–91 MB (release), 93 MB (debug).**
+
+| # | Check | Result |
+|---|---|---|
+| 1 | shell output reaches the screen | ✔ prompt on a 125x40 terminal |
+| 2 | typing works — `echo SPIKE_OK $((40+2)) size=$(stty size)` typed through the view's input path, Return through `keyDown` | ✔ `SPIKE_OK 42 size=40 125` on screen |
+| 3 | window renders — `cacheDisplay` offscreen bitmap has more than one colour | ✔ |
+| 4 | resize reaches the PTY — window 1000x640 → 700x420, then `stty size` | ✔ `125x40 → 87x26` |
+| 5 | `ps -o rss=` ≤ 80 MB | ✘ 89.2 / 89.7 / 90.8 MB across runs (107 MB under `leaks`) |
+
+Release binary: **9.2 MB** (SwiftTerm + AppKit + `SSHCore` + libssh2 + libcrypto, unstripped).
+
+## Why the RSS gate cannot be met on this OS
+
+RSS counts every resident page, including the pages of system frameworks (AppKit, CoreText, CoreUI,
+SiriTTS, BiomeLibrary, Vision, CoreML …) that AppKit maps into any GUI process. Measured with a
+minimal AppKit process (`floor.swift`: one empty 1000x640 window, no SwiftTerm, no SSH):
+
+| Process | `ps -o rss=` | `phys_footprint` |
+|---|---|---|
+| empty AppKit window, nothing painted | 70.1 MB | 13 MB |
+| A1 spike, release, connected shell on screen | 89–91 MB | 42–45 MB |
+| Terminal.app on this machine | 100 MB | 88 MB |
+| Finder | 78 MB | — |
+
+Stage by stage (release, `SPIKE_RSS_TRACE=1`):
+
+| Stage | RSS | Footprint | Delta |
+|---|---|---|---|
+| process start | 8.9 MB | 2.0 MB | |
+| AppKit up, `TerminalView` built | 51.4 MB | 13.7 MB | AppKit + frameworks: +11.7 MB footprint, +42 MB shared pages |
+| window on screen | 59.1 MB | 19.9 MB | +6.2 MB |
+| SSH connected + shell open | 78.4 MB | 22.2 MB | **+2.3 MB for the whole SSH stack** (libssh2, libcrypto, `Transport`) |
+| first prompt painted | 89.7 MB | 42.2 MB | **+20 MB `IOSurface`**: the window's backing store |
+
+`vmmap --summary` confirms the last step: `IOSurface` dirty = 20.3 MB in the spike versus 128 KB in
+the empty window. macOS 26 allocates the backing store of a painted 1000x672@2x window in-process
+(2000x1344 px x 4 bytes, double-buffered). The empty-window floor never painted, so it never paid
+this. Any AppKit or SwiftUI app that paints a window of this size therefore sits at ≈90 MB RSS
+before its own code runs. Removing the layer backing from `TerminalView` was tried and rejected:
+`IOSurface` did not change (it belongs to the window) and key input broke.
+
+So the plan's memory budgets in RSS (A1 "≤ 80 MB", §2 "idle ≤ 60 MB RSS") are below the OS floor on
+macOS 26 and no code change can reach them. The number that reflects what the app itself costs is
+`phys_footprint` (Activity Monitor's Memory column): **42–45 MB**, of which 20 MB is the OS window
+surface and 2.3 MB the SSH stack. A budget of "idle footprint ≤ 80 MB" would pass with 35 MB of
+headroom; the §2 idle target needs the same change. Gate revision pending the user's decision; the
+self-test keeps reporting both numbers.
+
+## Memory-safety evidence
+
+- `leaks --atExit -- .build/release/SShailer --self-test`: 288 leaks for 18,816 bytes, every one a
+  `ROOT CYCLE: <NSXPCConnection>` (AppKit's own XPC connections alive at `exit()`); none in
+  `SSHCore`, `TerminalKit` or the spike. Phase 0's CLI process had 0 because it opens no window.
+- Debug build: same 4/5, RSS 93 MB (unoptimised SwiftTerm).
+
+## Lessons for the product
+
+1. Memory gates must use `phys_footprint` (`task_info(TASK_VM_INFO)` from inside the process, or
+   `footprint <pid>`), never `ps -o rss=`; `currentFootprintBytes()` in `main.swift` is the helper to
+   move into the real app's budget check.
+2. Transient test work (polling `visibleRowsText`, the `cacheDisplay` bitmap) inflates footprint by
+   ~60–100 MB until the allocator returns pages; measure after the burst settles (`SPIKE_HOLD`).
+3. The self-test's input goes in through `terminal.inputSender.send` (the path `keyDown` uses) and a
+   synthesised Return key event delivered to `keyDown`; no synthesized NSEvents for the text itself.
+4. The first prompt must be on screen before typing (same typeahead rule as Phase 0).
+5. `OPENSSL_init_crypto` now passes `OPENSSL_INIT_NO_LOAD_CONFIG` as well as `NO_ATEXIT`: libssh2 needs
+   only built-in default-provider algorithms, so `openssl.cnf` and any provider/engine it pulls in
+   are skipped.

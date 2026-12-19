@@ -12,7 +12,9 @@ public enum LibSSH2 {
         // teardown runs after Swift's own runtime cleanup has begun and crashes (verified with
         // OpenSSL 3.6.2 on macOS 26: SIGSEGV in impl_free <- OPENSSL_cleanup). The OS reclaims
         // all memory at exit anyway; an app must never "crash on quit" over a library's housekeeping.
-        OPENSSL_init_crypto(UInt64(OPENSSL_INIT_NO_ATEXIT), nil)
+        // NO_LOAD_CONFIG: libssh2 needs only built-in default-provider algorithms, so skip openssl.cnf
+        // and whatever engines/providers it would pull in.
+        OPENSSL_init_crypto(UInt64(OPENSSL_INIT_NO_ATEXIT | OPENSSL_INIT_NO_LOAD_CONFIG), nil)
         libssh2_init(0)
     }()
 
