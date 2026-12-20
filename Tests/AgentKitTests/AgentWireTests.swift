@@ -14,7 +14,7 @@ import Testing
         }
         #expect(mpint("") == "00000000")
         #expect(mpint("01") == "0000000101")
-        #expect(mpint("ff") == "00000001ff")
+        #expect(mpint("ff") == "0000000200ff")  // a set high bit needs a leading zero
         #expect(mpint("0080") == "000000020080")
         #expect(mpint("0000000000000000000000000000" + "01") == "0000000101")
     }

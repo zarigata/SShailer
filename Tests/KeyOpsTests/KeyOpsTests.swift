@@ -26,10 +26,10 @@ import Testing
             let made = try SSHKey.generate(kind, comment: "test \(kind.rawValue)", passphrase: Secret("hunter2"))
             #expect(String(decoding: made.privateKeyPEM, as: UTF8.self).contains("ENCRYPTED PRIVATE KEY"))
             let info = try SSHKey.inspect(made.privateKeyPEM, passphrase: Secret("hunter2"))
-            #expect(info.kind.rawValue == kind.rawValue.replacingOccurrences(of: "4096", with: "").replacingOccurrences(of: "256", with: ""))
+            #expect(info.kind.rawValue == kind.rawValue.replacingOccurrences(of: "4096", with: ""))
             #expect(info.isEncrypted)
-            #expect(info.publicKeyLine == made.publicKeyLine)
-            #expect(info.publicKeyLine.hasSuffix("test \(kind.rawValue)"))
+            // A private key file carries no comment: the generated line is the inspected one plus it.
+            #expect(made.publicKeyLine == "\(info.publicKeyLine) test \(kind.rawValue)")
             // Wrong passphrase must be reported as such, not as a crypto failure.
             #expect(throws: KeyOpsError.badPassphrase) {
                 _ = try SSHKey.inspect(made.privateKeyPEM, passphrase: Secret("wrong"))

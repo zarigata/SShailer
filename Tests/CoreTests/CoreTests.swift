@@ -14,7 +14,8 @@ struct CoreTests {
 
     @Test func quickConnectParsesUserHostPort() {
         let a = HostProfile(quickConnect: "bob@box:2222", defaultUsername: "me")
-        #expect(a.username == "bob" && a.hostname == "box" && a.port == 2222 && a.displayName == "bob@box:2222")
+        #expect(a.username == "bob" && a.hostname == "box" && a.port == 2222)
+        #expect(a.displayName == "bob@box" && a.endpoint == "bob@box:2222")
         let b = HostProfile(quickConnect: "example.com", defaultUsername: "me")
         #expect(b.username == "me" && b.hostname == "example.com" && b.port == 22)
         let c = HostProfile(quickConnect: "[2001:db8::1]:2200", defaultUsername: "me")
@@ -32,7 +33,8 @@ struct CoreTests {
         let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let file = dir.appending(path: "hosts.json")
-        func write(_ hosts: [HostProfile]) throws { try JSONEncoder().encode(HostStore.Document(hosts: hosts)).write(to: file) }
+        // Written the way the store writes (ISO dates), since that is the only format it reads back.
+        func write(_ hosts: [HostProfile]) throws { try fileStore.save(HostStore.Document(hosts: hosts)) }
         let fileStore = JSONFile(url: file)
 
         let b = HostProfile(name: "beta", hostname: "b", port: 22, username: "u", auth: [])
