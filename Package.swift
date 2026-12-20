@@ -99,7 +99,9 @@ let package = Package(
         // Passwords and passphrases in the Keychain (Touch ID guard needs an Apple-issued identity).
         .target(name: "KeychainCore", dependencies: ["Core"]),
         // In-process ssh-agent over a Unix socket, with Touch ID-gated Secure Enclave keys.
-        .target(name: "AgentKit"),
+        // Core is imported (SSH wire helpers); without the declared dependency a clean build can
+        // compile this target before Core's module exists.
+        .target(name: "AgentKit", dependencies: ["Core"]),
         // AI Copilot backends: Ollama (native NDJSON) and any OpenAI-compatible endpoint (SSE).
         .target(name: "AIKit"),
         // Key inspection, generation and PuTTY .ppk import on top of libcrypto.
